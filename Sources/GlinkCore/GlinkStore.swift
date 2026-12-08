@@ -1,0 +1,941 @@
+import Foundation
+import Observation
+
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+/// Reactive `@Observable` state container for Glink changelogs, requests, threads, desktop OTP auth,
+/// RFC 8252 system-browser OAuth, and 2-way claim handshakes.
+@MainActor
+@Observable
+public final class GlinkStore {
+    public let client: GlinkClient
+    public let configuration: GlinkConfiguration
+
+    public private(set) var status: GlinkStatus?
+    public private(set) var changelogs: [GlinkChangelog] = []
+    public private(set) var requests: [GlinkRequestListItem] = []
+    public private(set) var activeThread: GlinkThread?
+
+    public private(set) var needsDesktopAuth: Bool = false
+    public private(set) var hasDesktopSession: Bool = false
+
+    public private(set) var isLoadingStatus: Bool = false
+    public private(set) var isLoadingChangelogs: Bool = false
+    public private(set) var isLoadingRequests: Bool = false
+    public private(set) var isLoadingThread: Bool = false
+    public private(set) var isSubmitting: Bool = false
+    public private(set) var oauthInProgress: Bool = false
+
+    public var errorMessage: String?
+
+    private var oauthTask: Task<GlinkAccountProfile, Error>?
+
+    public init(configuration: GlinkConfiguration) {
+        self.configuration = configuration
+        self.client = GlinkClient(configuration: configuration)
+    }
+
+    public init(client: GlinkClient) {
+        self.client = client
+        self.configuration = client.configuration
+    }
+
+    // MARK: - Unread Counts
+
+    public var unreadChangelogs: Int {
+        if let status {
+            return max(0, status.unreadChangelogs)
+        }
+        return changelogs.reduce(0) { $0 + ($1.read ? 0 : 1) }
+    }
+
+    public var unseenChangelogs: Int {
+        if let status {
+            return max(0, status.unseenChangelogs)
+        }
+        return changelogs.reduce(0) { $0 + ($1.seen ? 0 : 1) }
+    }
+
+    public var unreadRequests: Int {
+        if let status {
+            return max(0, status.unreadRequests)
+        }
+        return requests.reduce(0) { $0 + ($1.unread ? 1 : 0) }
+    }
+
+    public var totalUnread: Int {
+        unreadChangelogs + unreadRequests
+    }
+
+    // MARK: - Loading
+
+    @discardableResult
+    public func refreshStatus() async -> GlinkStatus? {
+        isLoadingStatus = true
+        defer { isLoadingStatus = false }
+
+        hasDesktopSession = await client.hasDesktopToken()
+
+        do {
+            let next = try await client.getStatus()
+            self.status = next
+            self.needsDesktopAuth = false
+            self.errorMessage = nil
+            return next
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+            self.needsDesktopAuth = true
+            self.errorMessage = nil
+            return nil
+        } catch {
+            self.errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func loadChangelogs(limit: Int? = nil) async -> [GlinkChangelog] {
+        isLoadingChangelogs = true
+        defer { isLoadingChangelogs = false }
+
+        do {
+            let response = try await client.getChangelogs(limit: limit)
+            self.changelogs = response.changelogs
+            self.needsDesktopAuth = false
+            self.errorMessage = nil
+            if var currentStatus = self.status {
+                currentStatus.unreadChangelogs = response.unreadCount
+                currentStatus.unseenChangelogs = response.unseenCount
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                self.status = currentStatus
+            }
+            return response.changelogs
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+            self.needsDesktopAuth = true
+            self.errorMessage = nil
+            return self.changelogs
+        } catch {
+            self.errorMessage = error.localizedDescription
+            return self.changelogs
+        }
+    }
+
+    @discardableResult
+    public func loadRequests(status filter: GlinkRequestStatusFilter = .all) async -> [GlinkRequestListItem] {
+        isLoadingRequests = true
+        defer { isLoadingRequests = false }
+
+        do {
+            let response = try await client.getRequests(status: filter)
+            self.requests = response.requests
+            self.needsDesktopAuth = false
+            self.errorMessage = nil
+            if var currentStatus = self.status {
+                currentStatus.unreadRequests = response.unreadCount
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                self.status = currentStatus
+            }
+            return response.requests
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+            self.needsDesktopAuth = true
+            self.errorMessage = nil
+            return self.requests
+        } catch {
+            self.errorMessage = error.localizedDescription
+            return self.requests
+        }
+    }
+
+    @discardableResult
+    public func openThread(id: String) async -> GlinkThread? {
+        isLoadingThread = true
+        defer { isLoadingThread = false }
+
+        do {
+            let thread = try await client.getRequest(id: id)
+            self.activeThread = thread
+            self.errorMessage = nil
+
+            if let idx = self.requests.firstIndex(where: { $0.id == id }) {
+                self.requests[idx].seen = thread.seen
+                self.requests[idx].seenAt = thread.seenAt
+                self.requests[idx].closed = thread.closed
+                self.requests[idx].statusLabel = thread.statusLabel
+                self.requests[idx].statusColor = thread.statusColor
+                self.requests[idx].commentCount = thread.comments.count
+                // Opening a thread records seen state only; read/unread state stays explicit.
+            }
+            return thread
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+            self.needsDesktopAuth = true
+            self.errorMessage = nil
+            return nil
+        } catch {
+            self.errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func closeActiveThread() {
+        activeThread = nil
+    }
+
+    // MARK: - Seen vs. Manual Read Semantics (Optimistic + Targeted Per-Item Rollback)
+
+    private struct ChangelogStateSnapshot {
+        let seen: Bool
+        let seenAt: Date?
+        let read: Bool
+        let readAt: Date?
+    }
+
+    private struct RequestStateSnapshot {
+        let seen: Bool
+        let seenAt: Date?
+        let read: Bool
+        let readAt: Date?
+        let unread: Bool
+        let unreadReason: String?
+    }
+
+    /// Marks changelogs `seen` ONLY. Never clears `read` or the red unread bell badge!
+    public func markChangelogsSeen(ids: [String]? = nil) async {
+        let targetIDs: Set<String>
+        if let ids {
+            targetIDs = Set(ids)
+        } else {
+            targetIDs = Set(changelogs.filter { !$0.seen }.map(\.id))
+        }
+        guard !targetIDs.isEmpty || ids == nil else { return }
+
+        let now = Date()
+        var snapshots: [String: ChangelogStateSnapshot] = [:]
+        var newlySeenCount = 0
+
+        for idx in changelogs.indices where targetIDs.contains(changelogs[idx].id) {
+            let item = changelogs[idx]
+            snapshots[item.id] = ChangelogStateSnapshot(
+                seen: item.seen,
+                seenAt: item.seenAt,
+                read: item.read,
+                readAt: item.readAt
+            )
+            if !item.seen {
+                newlySeenCount += 1
+                changelogs[idx].seen = true
+                changelogs[idx].seenAt = now
+            }
+        }
+
+        if newlySeenCount > 0, var currentStatus = status {
+            currentStatus.unseenChangelogs = max(0, currentStatus.unseenChangelogs - newlySeenCount)
+            // Intentionally DO NOT touch currentStatus.unreadChangelogs or currentStatus.totalUnread!
+            status = currentStatus
+        }
+
+        do {
+            _ = try await client.markChangelogsSeen(ids: ids)
+        } catch {
+            // Targeted rollback ONLY for items modified by this call.
+            for idx in changelogs.indices {
+                if let snap = snapshots[changelogs[idx].id] {
+                    changelogs[idx].seen = snap.seen
+                    changelogs[idx].seenAt = snap.seenAt
+                }
+            }
+            if newlySeenCount > 0, var currentStatus = status {
+                currentStatus.unseenChangelogs += newlySeenCount
+                status = currentStatus
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Explicitly marks changelogs read (clears red badge) with optimistic UI update and targeted per-item rollback.
+    public func markChangelogsRead(ids: [String]? = nil) async {
+        let targetIDs: Set<String>
+        if let ids {
+            targetIDs = Set(ids)
+        } else {
+            targetIDs = Set(changelogs.filter { !$0.read }.map(\.id))
+        }
+
+        let now = Date()
+        var snapshots: [String: ChangelogStateSnapshot] = [:]
+        var newlyReadCount = 0
+        var newlySeenCount = 0
+
+        for idx in changelogs.indices where targetIDs.contains(changelogs[idx].id) {
+            let item = changelogs[idx]
+            snapshots[item.id] = ChangelogStateSnapshot(
+                seen: item.seen,
+                seenAt: item.seenAt,
+                read: item.read,
+                readAt: item.readAt
+            )
+            if !item.read {
+                newlyReadCount += 1
+                changelogs[idx].read = true
+                changelogs[idx].readAt = now
+            }
+            if !item.seen {
+                newlySeenCount += 1
+                changelogs[idx].seen = true
+                changelogs[idx].seenAt = item.seenAt ?? now
+            }
+        }
+
+        let prevUnreadStatus = status?.unreadChangelogs
+        let prevUnseenStatus = status?.unseenChangelogs
+        if var currentStatus = status {
+            if ids == nil {
+                currentStatus.unreadChangelogs = 0
+                currentStatus.unseenChangelogs = 0
+            } else {
+                currentStatus.unreadChangelogs = max(0, currentStatus.unreadChangelogs - newlyReadCount)
+                currentStatus.unseenChangelogs = max(0, currentStatus.unseenChangelogs - newlySeenCount)
+            }
+            currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+            status = currentStatus
+        }
+
+        do {
+            _ = try await client.markChangelogsRead(ids: ids)
+        } catch {
+            // Targeted rollback ONLY for items modified by this call.
+            for idx in changelogs.indices {
+                if let snap = snapshots[changelogs[idx].id] {
+                    changelogs[idx].seen = snap.seen
+                    changelogs[idx].seenAt = snap.seenAt
+                    changelogs[idx].read = snap.read
+                    changelogs[idx].readAt = snap.readAt
+                }
+            }
+            if var currentStatus = status {
+                if ids == nil, let prevUnreadStatus, let prevUnseenStatus {
+                    currentStatus.unreadChangelogs = prevUnreadStatus
+                    currentStatus.unseenChangelogs = prevUnseenStatus
+                } else {
+                    currentStatus.unreadChangelogs += newlyReadCount
+                    currentStatus.unseenChangelogs += newlySeenCount
+                }
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                status = currentStatus
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Explicitly marks changelogs unread (restores red badge) with optimistic UI update and targeted per-item rollback.
+    public func markChangelogsUnread(ids: [String]) async {
+        let targetIDs = Set(ids)
+        guard !targetIDs.isEmpty else { return }
+
+        var snapshots: [String: ChangelogStateSnapshot] = [:]
+        var newlyUnreadCount = 0
+
+        for idx in changelogs.indices where targetIDs.contains(changelogs[idx].id) {
+            let item = changelogs[idx]
+            snapshots[item.id] = ChangelogStateSnapshot(
+                seen: item.seen,
+                seenAt: item.seenAt,
+                read: item.read,
+                readAt: item.readAt
+            )
+            if item.read {
+                newlyUnreadCount += 1
+                changelogs[idx].read = false
+                changelogs[idx].readAt = nil
+            }
+        }
+
+        if newlyUnreadCount > 0, var currentStatus = status {
+            currentStatus.unreadChangelogs += newlyUnreadCount
+            currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+            status = currentStatus
+        }
+
+        do {
+            _ = try await client.markChangelogsUnread(ids: ids)
+        } catch {
+            for idx in changelogs.indices {
+                if let snap = snapshots[changelogs[idx].id] {
+                    changelogs[idx].read = snap.read
+                    changelogs[idx].readAt = snap.readAt
+                }
+            }
+            if newlyUnreadCount > 0, var currentStatus = status {
+                currentStatus.unreadChangelogs = max(0, currentStatus.unreadChangelogs - newlyUnreadCount)
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                status = currentStatus
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Explicitly marks a single request thread read with optimistic update and targeted rollback.
+    public func markRequestRead(id: String) async {
+        let now = Date()
+        var listSnapshot: RequestStateSnapshot?
+        var threadSnapshot: RequestStateSnapshot?
+        var wasUnread = false
+
+        if let idx = requests.firstIndex(where: { $0.id == id }) {
+            let item = requests[idx]
+            listSnapshot = RequestStateSnapshot(
+                seen: item.seen,
+                seenAt: item.seenAt,
+                read: item.read,
+                readAt: item.readAt,
+                unread: item.unread,
+                unreadReason: item.unreadReason
+            )
+            wasUnread = item.unread
+            requests[idx].seen = true
+            requests[idx].seenAt = item.seenAt ?? now
+            requests[idx].read = true
+            requests[idx].readAt = now
+            requests[idx].unread = false
+            requests[idx].unreadReason = nil
+        }
+
+        if var thread = activeThread, thread.id == id {
+            threadSnapshot = RequestStateSnapshot(
+                seen: thread.seen,
+                seenAt: thread.seenAt,
+                read: thread.read,
+                readAt: thread.readAt,
+                unread: thread.unread,
+                unreadReason: thread.unreadReason
+            )
+            if listSnapshot == nil {
+                wasUnread = thread.unread
+            }
+            thread.seen = true
+            thread.seenAt = thread.seenAt ?? now
+            thread.read = true
+            thread.readAt = now
+            thread.unread = false
+            thread.unreadReason = nil
+            activeThread = thread
+        }
+
+        if wasUnread, var currentStatus = status {
+            currentStatus.unreadRequests = max(0, currentStatus.unreadRequests - 1)
+            currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+            status = currentStatus
+        }
+
+        do {
+            _ = try await client.markRequestRead(id: id)
+        } catch {
+            if let snap = listSnapshot, let idx = requests.firstIndex(where: { $0.id == id }) {
+                requests[idx].seen = snap.seen
+                requests[idx].seenAt = snap.seenAt
+                requests[idx].read = snap.read
+                requests[idx].readAt = snap.readAt
+                requests[idx].unread = snap.unread
+                requests[idx].unreadReason = snap.unreadReason
+            }
+            if let snap = threadSnapshot, var thread = activeThread, thread.id == id {
+                thread.seen = snap.seen
+                thread.seenAt = snap.seenAt
+                thread.read = snap.read
+                thread.readAt = snap.readAt
+                thread.unread = snap.unread
+                thread.unreadReason = snap.unreadReason
+                activeThread = thread
+            }
+            if wasUnread, var currentStatus = status {
+                currentStatus.unreadRequests += 1
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                status = currentStatus
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Explicitly marks a single request thread unread with optimistic update and targeted rollback.
+    public func markRequestUnread(id: String) async {
+        var listSnapshot: RequestStateSnapshot?
+        var threadSnapshot: RequestStateSnapshot?
+        var becameUnread = false
+
+        if let idx = requests.firstIndex(where: { $0.id == id }) {
+            let item = requests[idx]
+            listSnapshot = RequestStateSnapshot(
+                seen: item.seen,
+                seenAt: item.seenAt,
+                read: item.read,
+                readAt: item.readAt,
+                unread: item.unread,
+                unreadReason: item.unreadReason
+            )
+            becameUnread = !item.unread
+            requests[idx].read = false
+            requests[idx].readAt = nil
+            requests[idx].unread = true
+        }
+
+        if var thread = activeThread, thread.id == id {
+            threadSnapshot = RequestStateSnapshot(
+                seen: thread.seen,
+                seenAt: thread.seenAt,
+                read: thread.read,
+                readAt: thread.readAt,
+                unread: thread.unread,
+                unreadReason: thread.unreadReason
+            )
+            if listSnapshot == nil {
+                becameUnread = !thread.unread
+            }
+            thread.read = false
+            thread.readAt = nil
+            thread.unread = true
+            activeThread = thread
+        }
+
+        if becameUnread, var currentStatus = status {
+            currentStatus.unreadRequests += 1
+            currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+            status = currentStatus
+        }
+
+        do {
+            _ = try await client.markRequestUnread(id: id)
+        } catch {
+            if let snap = listSnapshot, let idx = requests.firstIndex(where: { $0.id == id }) {
+                requests[idx].read = snap.read
+                requests[idx].readAt = snap.readAt
+                requests[idx].unread = snap.unread
+            }
+            if let snap = threadSnapshot, var thread = activeThread, thread.id == id {
+                thread.read = snap.read
+                thread.readAt = snap.readAt
+                thread.unread = snap.unread
+                activeThread = thread
+            }
+            if becameUnread, var currentStatus = status {
+                currentStatus.unreadRequests = max(0, currentStatus.unreadRequests - 1)
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                status = currentStatus
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Reporting, Replies & State Transitions
+
+    @discardableResult
+    public func uploadAttachment(
+        data: Data,
+        fileName: String,
+        mimeType: String,
+        emailProof: String? = nil
+    ) async throws -> GlinkUploadedAttachment {
+        try await client.uploadFile(
+            data: data,
+            fileName: fileName,
+            mimeType: mimeType,
+            emailProof: emailProof
+        )
+    }
+
+    @discardableResult
+    public func submitReport(
+        title: String,
+        content: String,
+        categoryId: String? = nil,
+        imageIds: [String] = [],
+        meta: [String: GlinkJSONValue]? = nil,
+        emailProof: String? = nil
+    ) async throws -> GlinkCreatedRequest {
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        do {
+            let created = try await client.createRequest(
+                GlinkCreateRequestInput(
+                    title: title,
+                    content: content,
+                    categoryId: categoryId,
+                    imageIds: imageIds.isEmpty ? nil : imageIds,
+                    meta: meta,
+                    emailProof: emailProof
+                )
+            )
+            errorMessage = nil
+
+            let listItem = GlinkRequestListItem(
+                id: created.id,
+                title: created.title,
+                contentPreview: String(created.content.prefix(280)),
+                createdAt: created.createdAt,
+                updatedAt: created.updatedAt,
+                closed: created.closed,
+                isPublic: created.isPublic,
+                statusLabel: created.statusLabel,
+                statusColor: nil,
+                category: created.category,
+                commentCount: 0,
+                claimed: created.claimed,
+                seen: true,
+                seenAt: created.createdAt,
+                read: true,
+                readAt: created.createdAt,
+                unread: false,
+                unreadReason: nil
+            )
+            requests.removeAll { $0.id == created.id }
+            requests.insert(listItem, at: 0)
+            return created
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+            needsDesktopAuth = true
+            throw apiError
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func replyToThread(
+        requestId: String,
+        text: String,
+        imageIds: [String] = []
+    ) async throws -> GlinkComment {
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        do {
+            let comment = try await client.addComment(
+                requestId: requestId,
+                text: text,
+                imageIds: imageIds.isEmpty ? nil : imageIds
+            )
+            errorMessage = nil
+            let now = comment.createdAt
+
+            var clearedUnread = false
+            if let idx = requests.firstIndex(where: { $0.id == requestId }) {
+                if requests[idx].unread {
+                    clearedUnread = true
+                }
+                requests[idx].commentCount += 1
+                requests[idx].updatedAt = now
+                requests[idx].lastCommentAt = now
+                requests[idx].lastCommentByOwner = false
+                requests[idx].seen = true
+                requests[idx].seenAt = now
+                requests[idx].read = true
+                requests[idx].readAt = now
+                requests[idx].unread = false
+                requests[idx].unreadReason = nil
+            }
+
+            if var thread = activeThread, thread.id == requestId {
+                if !clearedUnread && thread.unread {
+                    clearedUnread = true
+                }
+                thread.comments.append(comment)
+                thread.updatedAt = now
+                thread.seen = true
+                thread.seenAt = now
+                thread.read = true
+                thread.readAt = now
+                thread.unread = false
+                thread.unreadReason = nil
+                activeThread = thread
+            }
+
+            if clearedUnread, var currentStatus = status {
+                currentStatus.unreadRequests = max(0, currentStatus.unreadRequests - 1)
+                currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
+                status = currentStatus
+            }
+
+            return comment
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func toggleClosed(requestId: String) async throws -> GlinkCloseReopenResponse {
+        let isCurrentlyClosed: Bool
+        if let thread = activeThread, thread.id == requestId {
+            isCurrentlyClosed = thread.closed
+        } else if let item = requests.first(where: { $0.id == requestId }) {
+            isCurrentlyClosed = item.closed
+        } else {
+            isCurrentlyClosed = false
+        }
+
+        do {
+            let result = isCurrentlyClosed
+                ? try await client.reopenRequest(id: requestId)
+                : try await client.closeRequest(id: requestId)
+            errorMessage = nil
+
+            let nextStatusLabel = result.closed ? "Closed" : "Open"
+            if let idx = requests.firstIndex(where: { $0.id == requestId }) {
+                requests[idx].closed = result.closed
+                requests[idx].statusLabel = nextStatusLabel
+            }
+            if var thread = activeThread, thread.id == requestId {
+                thread.closed = result.closed
+                thread.statusLabel = nextStatusLabel
+                activeThread = thread
+            }
+            return result
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    // MARK: - Desktop Self-Service OTP Auth
+
+    @discardableResult
+    public func startDesktopAuth(email: String) async throws -> GlinkVerifyStart {
+        do {
+            let start = try await client.startDesktopAuth(email: email)
+            errorMessage = nil
+            return start
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func confirmDesktopAuth(
+        challengeId: String,
+        email: String,
+        code: String
+    ) async throws -> GlinkDesktopAuthSession {
+        do {
+            let session = try await client.confirmDesktopAuth(
+                challengeId: challengeId,
+                email: email,
+                code: code
+            )
+            self.needsDesktopAuth = false
+            self.hasDesktopSession = true
+            self.errorMessage = nil
+            _ = await refreshStatus()
+            return session
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func signOutDesktop() async throws {
+        cancelConnectGlinkAccount()
+        do {
+            _ = try await client.signOutDesktop()
+            self.hasDesktopSession = false
+            self.status = nil
+            self.changelogs = []
+            self.requests = []
+            self.activeThread = nil
+            self.needsDesktopAuth = true
+            self.errorMessage = nil
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+            self.hasDesktopSession = false
+            self.status = nil
+            self.changelogs = []
+            self.requests = []
+            self.activeThread = nil
+            self.needsDesktopAuth = true
+            self.errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    // MARK: - Glink Account OAuth (RFC 8252 System Browser) & Disconnect
+
+    @discardableResult
+    public func connectGlinkAccount(
+        pollInterval: Duration = .milliseconds(1500),
+        timeout: Duration = .seconds(300)
+    ) async throws -> GlinkAccountProfile {
+        cancelConnectGlinkAccount()
+        oauthInProgress = true
+        errorMessage = nil
+
+        let task = Task<GlinkAccountProfile, Error> { @MainActor in
+            let start = try await self.client.startDesktopOAuth(
+                deepLinkScheme: self.configuration.deepLinkScheme
+            )
+            let authorizeURL = try GlinkValidator.validateSafeRemoteURL(
+                start.authorizeUrl,
+                errorCode: "INVALID_AUTHORIZE_URL"
+            )
+            await self.openExternalURL(authorizeURL)
+
+            let clock = ContinuousClock()
+            let timeoutDeadline = clock.now.advanced(by: timeout)
+
+            while !Task.isCancelled {
+                if clock.now >= timeoutDeadline || Date() >= start.expiresAt {
+                    throw GlinkAPIError(
+                        status: 408,
+                        code: "OAUTH_TIMEOUT",
+                        message: "Glink sign-in timed out."
+                    )
+                }
+
+                try await Task.sleep(for: pollInterval)
+                try Task.checkCancellation()
+
+                let poll = try await self.client.pollDesktopOAuth(pollToken: start.pollToken)
+                switch poll.status {
+                case .pending:
+                    continue
+                case .completed:
+                    let refreshed = await self.refreshStatus()
+                    if let account = poll.account ?? refreshed?.glinkAccount {
+                        return account
+                    }
+                    throw GlinkAPIError(
+                        status: 500,
+                        code: "OAUTH_MISSING_ACCOUNT",
+                        message: "Glink sign-in completed without account details."
+                    )
+                case .failed:
+                    throw GlinkAPIError(
+                        status: 400,
+                        code: "OAUTH_FAILED",
+                        message: poll.error ?? "Glink sign-in failed."
+                    )
+                }
+            }
+
+            throw CancellationError()
+        }
+
+        self.oauthTask = task
+        defer {
+            self.oauthInProgress = false
+            self.oauthTask = nil
+        }
+
+        do {
+            return try await task.value
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func cancelConnectGlinkAccount() {
+        oauthTask?.cancel()
+        oauthTask = nil
+        oauthInProgress = false
+    }
+
+    public func disconnectAccount() async throws {
+        do {
+            _ = try await client.disconnectAccount()
+            errorMessage = nil
+            if var currentStatus = status {
+                currentStatus.glinkAccount = nil
+                status = currentStatus
+            }
+            _ = await refreshStatus()
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    // MARK: - 2-Way Claim Handshake
+
+    @discardableResult
+    public func startClaimHandoff() async throws -> GlinkClaimHandoff {
+        do {
+            let handoff = try await client.startClaimHandoff()
+            errorMessage = nil
+            return handoff
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func previewClaim(handoffToken: String) async throws -> GlinkClaimPreview {
+        do {
+            let preview = try await client.previewClaim(handoffToken: handoffToken)
+            errorMessage = nil
+            return preview
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func confirmClaim(
+        handoffToken: String,
+        requestIds: [String],
+        dismissIds: [String] = []
+    ) async throws -> GlinkClaimConfirmResult {
+        do {
+            let result = try await client.confirmClaim(
+                handoffToken: handoffToken,
+                requestIds: requestIds,
+                dismissIds: dismissIds
+            )
+            errorMessage = nil
+            if !result.claimedIds.isEmpty {
+                let claimedSet = Set(result.claimedIds)
+                for idx in requests.indices where claimedSet.contains(requests[idx].id) {
+                    requests[idx].claimed = true
+                }
+                if var thread = activeThread, claimedSet.contains(thread.id) {
+                    thread.claimed = true
+                    activeThread = thread
+                }
+            }
+            if !result.dismissedIds.isEmpty {
+                let dismissedSet = Set(result.dismissedIds)
+                requests.removeAll { dismissedSet.contains($0.id) }
+                if let thread = activeThread, dismissedSet.contains(thread.id) {
+                    activeThread = nil
+                }
+            }
+            return result
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    // MARK: - External URL Helper
+
+    public func openExternalURL(_ url: URL) async {
+        guard let safeURL = try? GlinkValidator.validateSafeRemoteURL(url.absoluteString) else {
+            return
+        }
+        if let customOpener = configuration.openExternalURL {
+            await customOpener(safeURL)
+            return
+        }
+        #if canImport(AppKit)
+        NSWorkspace.shared.open(safeURL)
+        #elseif canImport(UIKit)
+        await UIApplication.shared.open(safeURL)
+        #endif
+    }
+}
