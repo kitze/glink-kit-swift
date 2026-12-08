@@ -921,10 +921,48 @@ public struct GlinkDesktopOAuthStart: Codable, Sendable, Equatable {
     }
 }
 
-public enum GlinkDesktopOAuthPollStatus: String, Codable, Sendable, Equatable {
+public enum GlinkDesktopOAuthPollStatus: Codable, Sendable, Equatable {
     case pending
     case completed
     case failed
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .pending:
+            return "pending"
+        case .completed:
+            return "completed"
+        case .failed:
+            return "failed"
+        case .unknown(let value):
+            return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "pending":
+            self = .pending
+        case "completed":
+            self = .completed
+        case "failed":
+            self = .failed
+        default:
+            self = .unknown(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct GlinkDesktopOAuthPoll: Codable, Sendable, Equatable {

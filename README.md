@@ -19,7 +19,7 @@ Zero third-party dependencies (`Foundation`, `Security`, `SwiftUI`, `UniformType
 import GlinkKit
 import SwiftUI
 
-let glinkConfig = GlinkConfiguration.releaseFlow(
+let glinkConfig = try GlinkConfiguration.releaseFlow(
     username: "kitze",
     slug: "supermac",
     licenseKeyProvider: { await LicenseStore.shared.licenseKey },
@@ -55,7 +55,8 @@ struct ToolbarView: View {
 - **Path & URL validation**: validates `requestID` against `^[A-Za-z0-9_-]{1,128}$` before path construction and validates `uploadUrl`, `authorizeUrl`, `claimUrl`, and `embedUrl` against `https://` (or loopback `http://localhost` / `127.0.0.1`).
 - **RFC 8252 Desktop OAuth**: sends `X-Glink-Poll-Token` in a request header (never in the URL query string).
 - **Seen vs. Manual Read**: opening `What's New` or a thread marks items `seen` only; red unread badges clear only on explicit `Mark read` / `Mark all read` or replying to a thread.
-- **Keychain persistence**: desktop OTP device session tokens are stored with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+- **Keychain persistence**: desktop OTP device session tokens default to a per-app Keychain service (`"\(Bundle.main.bundleIdentifier ?? "so.glink.kit").glink"`). Pass `useDataProtectionKeychain: true` on signed macOS apps with a Keychain Access Groups entitlement to store with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (always enabled on iOS).
+- **Device label**: `deviceName` defaults to `Host.current().localizedName` on macOS (or `ProcessInfo.processInfo.hostName` on iOS) and is sent to your host BFF during desktop OTP sign-in; pass a custom `deviceName` to override.
 
 ## Building & Testing
 

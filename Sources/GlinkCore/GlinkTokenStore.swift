@@ -24,42 +24,71 @@ public struct GlinkKeychainError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Keychain-backed token storage using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+/// Keychain-backed token storage.
+///
+/// On iOS/iPadOS the Data Protection Keychain is always used with
+/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+/// On macOS, set `useDataProtectionKeychain: true` only when the app is signed
+/// with a Keychain Access Groups entitlement; leaving it `false` (default) uses
+/// the standard macOS Keychain and omits `kSecAttrAccessible` so unsigned and
+/// ad-hoc builds never fail with `errSecParam` (`-50`).
 public actor GlinkKeychainTokenStore: GlinkTokenStorage {
-    public let service: String
-    public let account: String
-    public let accessGroup: String?
+    public nonisolated let service: String
+    public nonisolated let account: String
+    public nonisolated let accessGroup: String?
+    public nonisolated let useDataProtectionKeychain: Bool
+
+    private let queue: DispatchQueue
 
     public init(
-        service: String,
+        service: String = GlinkConfiguration.defaultKeychainService(),
         account: String = "glink-desktop-session",
-        accessGroup: String? = nil
+        accessGroup: String? = nil,
+        useDataProtectionKeychain: Bool = false
     ) {
         self.service = service
         self.account = account
         self.accessGroup = accessGroup
+        self.useDataProtectionKeychain = useDataProtectionKeychain
+        self.queue = DispatchQueue(
+            label: "so.glink.kit.keychain.\(service)",
+            qos: .userInitiated,
+            target: .global(qos: .userInitiated)
+        )
     }
 
     public func loadToken() async throws -> String? {
-        var query = baseQuery()
-        query[kSecReturnData as String] = kCFBooleanTrue
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let service = self.service
+        let account = self.account
+        let accessGroup = self.accessGroup
+        let useDataProtection = self.useDataProtectionKeychain
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return try await runKeychainWork {
+            var query = Self.makeBaseQuery(
+                service: service,
+                account: account,
+                accessGroup: accessGroup,
+                useDataProtectionKeychain: useDataProtection
+            )
+            query[kSecReturnData as String] = kCFBooleanTrue
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        if status == errSecItemNotFound {
-            return nil
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+
+            if status == errSecItemNotFound {
+                return nil
+            }
+            guard status == errSecSuccess else {
+                throw GlinkKeychainError(status: status)
+            }
+            guard let data = result as? Data,
+                  let token = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
-        guard status == errSecSuccess else {
-            throw GlinkKeychainError(status: status)
-        }
-        guard let data = result as? Data,
-              let token = String(data: data, encoding: .utf8),
-              !token.isEmpty else {
-            return nil
-        }
-        return token
     }
 
     public func saveToken(_ token: String) async throws {
@@ -69,48 +98,118 @@ public actor GlinkKeychainTokenStore: GlinkTokenStorage {
             return
         }
 
+        let service = self.service
+        let account = self.account
+        let accessGroup = self.accessGroup
+        let useDataProtection = self.useDataProtectionKeychain
         let data = Data(trimmed.utf8)
-        var addQuery = baseQuery()
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecSuccess {
-            return
-        }
-
-        if addStatus == errSecDuplicateItem {
-            let updateQuery = baseQuery()
-            let attributesToUpdate: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            let updateStatus = SecItemUpdate(
-                updateQuery as CFDictionary,
-                attributesToUpdate as CFDictionary
+        try await runKeychainWork {
+            let includeAccessible = Self.shouldIncludeAccessibleAttribute(
+                useDataProtectionKeychain: useDataProtection
             )
-            guard updateStatus == errSecSuccess else {
-                throw GlinkKeychainError(status: updateStatus)
+            var addQuery = Self.makeBaseQuery(
+                service: service,
+                account: account,
+                accessGroup: accessGroup,
+                useDataProtectionKeychain: useDataProtection
+            )
+            addQuery[kSecValueData as String] = data
+            if includeAccessible {
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             }
-            return
-        }
 
-        throw GlinkKeychainError(status: addStatus)
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecSuccess {
+                return
+            }
+
+            if addStatus == errSecDuplicateItem {
+                let updateQuery = Self.makeBaseQuery(
+                    service: service,
+                    account: account,
+                    accessGroup: accessGroup,
+                    useDataProtectionKeychain: useDataProtection
+                )
+                var attributesToUpdate: [String: Any] = [
+                    kSecValueData as String: data,
+                ]
+                if includeAccessible {
+                    attributesToUpdate[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                }
+                let updateStatus = SecItemUpdate(
+                    updateQuery as CFDictionary,
+                    attributesToUpdate as CFDictionary
+                )
+                guard updateStatus == errSecSuccess else {
+                    throw GlinkKeychainError(status: updateStatus)
+                }
+                return
+            }
+
+            throw GlinkKeychainError(status: addStatus)
+        }
     }
 
     public func deleteToken() async throws {
-        let status = SecItemDelete(baseQuery() as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw GlinkKeychainError(status: status)
+        let service = self.service
+        let account = self.account
+        let accessGroup = self.accessGroup
+        let useDataProtection = self.useDataProtectionKeychain
+
+        try await runKeychainWork {
+            let query = Self.makeBaseQuery(
+                service: service,
+                account: account,
+                accessGroup: accessGroup,
+                useDataProtectionKeychain: useDataProtection
+            )
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw GlinkKeychainError(status: status)
+            }
         }
     }
 
-    private func baseQuery() -> [String: Any] {
+    private func runKeychainWork<T: Sendable>(
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let queue = self.queue
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    continuation.resume(returning: try operation())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func shouldIncludeAccessibleAttribute(useDataProtectionKeychain: Bool) -> Bool {
+        #if os(macOS)
+        return useDataProtectionKeychain
+        #else
+        return true
+        #endif
+    }
+
+    private static func makeBaseQuery(
+        service: String,
+        account: String,
+        accessGroup: String?,
+        useDataProtectionKeychain: Bool
+    ) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        #if os(macOS)
+        if useDataProtectionKeychain {
+            query[kSecUseDataProtectionKeychain as String] = kCFBooleanTrue
+        }
+        #endif
         if let accessGroup, !accessGroup.isEmpty {
             query[kSecAttrAccessGroup as String] = accessGroup
         }

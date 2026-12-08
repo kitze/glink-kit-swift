@@ -1,6 +1,7 @@
 import Foundation
 import GlinkCore
 import GlinkKit
+import Security
 import XCTest
 
 final class GlinkKitTests: XCTestCase {
@@ -28,7 +29,7 @@ final class GlinkKitTests: XCTestCase {
     ) -> GlinkClient {
         let baseURL = URL(string: "https://\(host)\(pathPrefix)")!
         let provider: (@Sendable () async -> [String: String])? = authHeaders.isEmpty ? nil : { @Sendable in authHeaders }
-        let config = GlinkConfiguration(
+        let config = try! GlinkConfiguration(
             baseURL: baseURL,
             authHeadersProvider: provider,
             tokenStore: tokenStore,
@@ -69,7 +70,7 @@ final class GlinkKitTests: XCTestCase {
             """#)
         }
 
-        let config = GlinkConfiguration.releaseFlow(
+        let config = try GlinkConfiguration.releaseFlow(
             username: "kitze",
             slug: "supermac",
             baseOrigin: URL(string: "https://\(host)")!,
@@ -1191,6 +1192,415 @@ final class GlinkKitTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
         XCTAssertFalse(store.oauthInProgress)
+    }
+
+    // MARK: - 9. Security & Reliability Polish Tests (H2, H3, H4, M1, M2, M3, M4, M8, M9)
+
+    func testDefaultKeychainServiceAndDataProtectionDefaults() {
+        let defaultService = GlinkConfiguration.defaultKeychainService()
+        XCTAssertTrue(defaultService.hasSuffix(".glink"))
+        XCTAssertNotEqual(defaultService, "so.glink.kit")
+
+        let defaultStore = GlinkKeychainTokenStore()
+        XCTAssertEqual(defaultStore.service, defaultService)
+        XCTAssertFalse(defaultStore.useDataProtectionKeychain)
+
+        let dpStore = GlinkKeychainTokenStore(service: "com.example.app.glink", useDataProtectionKeychain: true)
+        XCTAssertTrue(dpStore.useDataProtectionKeychain)
+    }
+
+    func testMacOSKeychainRoundTripNeverFailsWithErrSecParam() async throws {
+        let uniqueService = "so.glink.kit.test.\(UUID().uuidString.lowercased())"
+        let keychainStore = GlinkKeychainTokenStore(service: uniqueService, account: "test-session")
+
+        do {
+            try await keychainStore.deleteToken()
+            let initial = try await keychainStore.loadToken()
+            XCTAssertNil(initial)
+
+            try await keychainStore.saveToken("  glk_desk_kc_1  ")
+            let loaded1 = try await keychainStore.loadToken()
+            XCTAssertEqual(loaded1, "glk_desk_kc_1")
+
+            // Update existing item (SecItemUpdate path)
+            try await keychainStore.saveToken("glk_desk_kc_2")
+            let loaded2 = try await keychainStore.loadToken()
+            XCTAssertEqual(loaded2, "glk_desk_kc_2")
+
+            try await keychainStore.deleteToken()
+            let afterDelete = try await keychainStore.loadToken()
+            XCTAssertNil(afterDelete)
+        } catch let kcError as GlinkKeychainError {
+            // H2: Must NEVER fail with errSecParam (-50) on unsigned/ad-hoc macOS builds!
+            XCTAssertNotEqual(kcError.status, errSecParam, "Keychain failed with errSecParam (-50)")
+            if kcError.status == errSecInteractionNotAllowed || kcError.status == errSecAuthFailed {
+                throw XCTSkip("Headless macOS Keychain is locked (\(kcError.status))")
+            }
+            throw kcError
+        }
+    }
+
+    @MainActor
+    func testOverlappingConnectGlinkAccountGenerationPreventsStateClobber() async throws {
+        let host = makeHost("oauth-gen")
+        let startCount = ManagedCounter()
+        let secondPollCount = ManagedCounter()
+
+        MockHTTPStore.shared.register(hosts: [host]) { req in
+            switch (req.method, req.url.path) {
+            case ("POST", "/api/glink/desktop/oauth/start"):
+                let n = startCount.increment()
+                return jsonResponse("""
+                {
+                  "authorizeUrl": "https://glink.so/api/external/oauth/authorize?attempt=\(n)",
+                  "pollToken": "pt_attempt_\(n)",
+                  "expiresAt": "2099-01-01T00:00:00Z"
+                }
+                """)
+
+            case ("GET", "/api/glink/desktop/oauth/poll"):
+                let token = req.header("X-Glink-Poll-Token") ?? ""
+                if token == "pt_attempt_1" {
+                    return jsonResponse(#"{"status":"pending"}"#)
+                }
+                let attempt = secondPollCount.increment()
+                if attempt < 3 {
+                    return jsonResponse(#"{"status":"pending"}"#)
+                }
+                return jsonResponse(#"""
+                {
+                  "status": "completed",
+                  "account": {
+                    "id": "u_gen_2",
+                    "name": "Second Attempt",
+                    "username": "second",
+                    "email": "second@example.com",
+                    "avatarUrl": null,
+                    "linkedAt": "2026-12-08T08:00:00Z"
+                  }
+                }
+                """#)
+
+            case ("GET", "/api/glink/status"):
+                return jsonResponse(#"""
+                {
+                  "enabled": true,
+                  "emailVerified": true,
+                  "canReport": true,
+                  "reportingEmail": "second@example.com",
+                  "glinkAccount": {
+                    "id": "u_gen_2",
+                    "name": "Second Attempt",
+                    "username": "second",
+                    "email": "second@example.com"
+                  },
+                  "unreadChangelogs": 0,
+                  "unseenChangelogs": 0,
+                  "unreadRequests": 0,
+                  "totalUnread": 0,
+                  "categories": []
+                }
+                """#)
+
+            default:
+                return jsonResponse(#"{"error":"unexpected"}"#, status: 404)
+            }
+        }
+
+        let store = GlinkStore(client: makeClient(host: host, openExternalURL: { _ in }))
+
+        // Start overlapping attempt A
+        let taskA = Task<GlinkAccountProfile, Error> { @MainActor in
+            try await store.connectGlinkAccount(pollInterval: .milliseconds(40), timeout: .seconds(5))
+        }
+
+        // Wait until attempt A is active
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertTrue(store.oauthInProgress)
+
+        // Start attempt B while A is still awaiting
+        let taskB = Task<GlinkAccountProfile, Error> { @MainActor in
+            try await store.connectGlinkAccount(pollInterval: .milliseconds(40), timeout: .seconds(5))
+        }
+
+        // Wait for A to finish cancelling and run its defer block
+        do {
+            _ = try await taskA.value
+            XCTFail("Expected taskA to be cancelled")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        // Attempt B MUST still show oauthInProgress == true (A's defer MUST NOT clobber B!)
+        XCTAssertTrue(store.oauthInProgress)
+        XCTAssertNil(store.errorMessage)
+
+        let account = try await taskB.value
+        XCTAssertEqual(account.username, "second")
+        XCTAssertFalse(store.oauthInProgress)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testConnectGlinkAccountURLErrorCancelledDoesNotSetErrorMessage() async {
+        let host = makeHost("oauth-url-cancel")
+        MockHTTPStore.shared.register(hosts: [host]) { req in
+            switch (req.method, req.url.path) {
+            case ("POST", "/api/glink/desktop/oauth/start"):
+                return jsonResponse(#"{"authorizeUrl":"https://glink.so/api/external/oauth/authorize?state=c","pollToken":"pt_cancel","expiresAt":"2099-01-01T00:00:00Z"}"#)
+            case ("GET", "/api/glink/desktop/oauth/poll"):
+                throw URLError(.cancelled)
+            default:
+                return jsonResponse(#"{"error":"not found"}"#, status: 404)
+            }
+        }
+
+        let store = GlinkStore(client: makeClient(host: host, openExternalURL: { _ in }))
+
+        do {
+            _ = try await store.connectGlinkAccount(pollInterval: .milliseconds(5), timeout: .seconds(2))
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got: \(error)")
+        }
+
+        XCTAssertNil(store.errorMessage)
+        XCTAssertFalse(store.oauthInProgress)
+    }
+
+    func testSignOutDesktopForcesStoredTokenOverProviderAuthAndRetainsTokenOnServerError() async throws {
+        let host = makeHost("signout-forced")
+        let responseStatus = ManagedCounter()
+
+        MockHTTPStore.shared.register(hosts: [host]) { req in
+            if req.method == "DELETE" && req.url.path == "/api/glink/desktop/auth" {
+                // M1: Must send stored glk_desk_ token (trimmed), NEVER provider's Sizzy JWT!
+                XCTAssertEqual(req.header("Authorization"), "Bearer glk_desk_forced_1")
+                let step = responseStatus.increment()
+                if step == 1 {
+                    return jsonResponse(#"{"error":"Transient failure"}"#, status: 500)
+                }
+                if step == 2 {
+                    return jsonResponse(#"{"error":"Token expired"}"#, status: 401)
+                }
+                return (204, [:], Data())
+            }
+            if req.method == "GET" && req.url.path == "/api/glink/status" {
+                XCTAssertEqual(req.header("Authorization"), "Bearer glk_desk_trimmed")
+                return jsonResponse(#"""
+                {
+                  "enabled": true,
+                  "emailVerified": true,
+                  "canReport": true,
+                  "reportingEmail": "trim@example.com",
+                  "unreadChangelogs": 0,
+                  "unseenChangelogs": 0,
+                  "unreadRequests": 0,
+                  "totalUnread": 0,
+                  "categories": []
+                }
+                """#)
+            }
+            return jsonResponse(#"{"error":"unexpected"}"#, status: 404)
+        }
+
+        // 1. Custom token store returning untrimmed token + Sizzy-style Authorization header provider
+        let rawTokenStore = RawUntrimmedTokenStore(token: "  glk_desk_forced_1 \n")
+        let config = try GlinkConfiguration(
+            baseURL: URL(string: "https://\(host)/api/glink")!,
+            authHeadersProvider: { ["Authorization": "Bearer sizzy_jwt_should_not_be_sent_on_signout"] },
+            tokenStore: rawTokenStore,
+            urlSession: makeMockURLSession()
+        )
+        let client = GlinkClient(configuration: config)
+
+        // 500 -> rethrow and KEEP local token so user can retry
+        do {
+            _ = try await client.signOutDesktop()
+            XCTFail("Expected 500 error")
+        } catch let err as GlinkAPIError {
+            XCTAssertEqual(err.status, 500)
+        }
+        let retained = try await rawTokenStore.loadToken()
+        XCTAssertNotNil(retained)
+
+        // 401 -> clear local token and succeed with ok: true
+        let res401 = try await client.signOutDesktop()
+        XCTAssertTrue(res401.ok)
+        let clearedAfter401 = try await rawTokenStore.loadToken()
+        XCTAssertNil(clearedAfter401)
+
+        // 204 -> clear local token and succeed with ok: true (M2)
+        try await rawTokenStore.saveToken("glk_desk_forced_1")
+        let res204 = try await client.signOutDesktop()
+        XCTAssertTrue(res204.ok)
+        let clearedAfter204 = try await rawTokenStore.loadToken()
+        XCTAssertNil(clearedAfter204)
+
+        // Trimmed token on regular BFF reads when authHeadersProvider is nil
+        let trimStore = RawUntrimmedTokenStore(token: "  glk_desk_trimmed\t")
+        let trimConfig = try GlinkConfiguration(
+            baseURL: URL(string: "https://\(host)/api/glink")!,
+            tokenStore: trimStore,
+            urlSession: makeMockURLSession()
+        )
+        let trimClient = GlinkClient(configuration: trimConfig)
+        let status = try await trimClient.getStatus()
+        XCTAssertEqual(status.reportingEmail, "trim@example.com")
+    }
+
+    func test204AndEmptyBodyDecodeAsGlinkOkResponse() async throws {
+        let host = makeHost("empty-204")
+        MockHTTPStore.shared.register(hosts: [host]) { req in
+            switch (req.method, req.url.path) {
+            case ("DELETE", "/api/glink/account"):
+                return (204, [:], Data())
+            case ("POST", "/api/glink/requests/req_1/read"):
+                return (200, [:], Data())
+            default:
+                return jsonResponse(#"{"error":"unexpected"}"#, status: 404)
+            }
+        }
+
+        let client = makeClient(host: host)
+        let disconnect = try await client.disconnectAccount()
+        XCTAssertTrue(disconnect.ok)
+
+        let markRead = try await client.markRequestRead(id: "req_1")
+        XCTAssertTrue(markRead.ok)
+    }
+
+    @MainActor
+    func testUnknownOAuthPollStatusTreatedAsPendingUntilCompleted() async throws {
+        let decoded = try GlinkJSONCoding.makeDecoder().decode(
+            GlinkDesktopOAuthPoll.self,
+            from: Data(#"{"status":"rate_limited"}"#.utf8)
+        )
+        XCTAssertEqual(decoded.status, .unknown("rate_limited"))
+        XCTAssertEqual(decoded.status.rawValue, "rate_limited")
+
+        let host = makeHost("oauth-unknown-status")
+        let polls = ManagedCounter()
+        MockHTTPStore.shared.register(hosts: [host]) { req in
+            switch (req.method, req.url.path) {
+            case ("POST", "/api/glink/desktop/oauth/start"):
+                return jsonResponse(#"{"authorizeUrl":"https://glink.so/api/external/oauth/authorize?s=u","pollToken":"pt_u","expiresAt":"2099-01-01T00:00:00Z"}"#)
+            case ("GET", "/api/glink/desktop/oauth/poll"):
+                let n = polls.increment()
+                if n == 1 {
+                    return jsonResponse(#"{"status":"slow_down"}"#)
+                }
+                return jsonResponse(#"""
+                {
+                  "status": "completed",
+                  "account": {
+                    "id": "u_unk_1",
+                    "name": "Pat",
+                    "username": "pat",
+                    "email": "pat@example.com"
+                  }
+                }
+                """#)
+            case ("GET", "/api/glink/status"):
+                return jsonResponse(#"""
+                {
+                  "enabled": true,
+                  "emailVerified": true,
+                  "canReport": true,
+                  "reportingEmail": "pat@example.com",
+                  "glinkAccount": {
+                    "id": "u_unk_1",
+                    "name": "Pat",
+                    "username": "pat",
+                    "email": "pat@example.com"
+                  },
+                  "unreadChangelogs": 0,
+                  "unseenChangelogs": 0,
+                  "unreadRequests": 0,
+                  "totalUnread": 0,
+                  "categories": []
+                }
+                """#)
+            default:
+                return jsonResponse(#"{"error":"unexpected"}"#, status: 404)
+            }
+        }
+
+        let store = GlinkStore(client: makeClient(host: host, openExternalURL: { _ in }))
+        let account = try await store.connectGlinkAccount(pollInterval: .milliseconds(5), timeout: .seconds(2))
+        XCTAssertEqual(account.username, "pat")
+        XCTAssertEqual(polls.value(), 2)
+    }
+
+    func testBaseURLRejectsQueryOrFragmentAndReleaseFlowRejectsPathTraversal() {
+        // M8: query or fragment in baseURL
+        XCTAssertThrowsError(
+            try GlinkConfiguration(baseURL: URL(string: "https://releaseflow.net/api/glink/kitze/app?x=1")!)
+        ) { error in
+            XCTAssertEqual((error as? GlinkAPIError)?.code, "INVALID_BASE_URL")
+        }
+
+        XCTAssertThrowsError(
+            try GlinkConfiguration(baseURL: URL(string: "https://releaseflow.net/api/glink/kitze/app#frag")!)
+        ) { error in
+            XCTAssertEqual((error as? GlinkAPIError)?.code, "INVALID_BASE_URL")
+        }
+
+        XCTAssertThrowsError(
+            try GlinkConfiguration(baseURL: URL(string: "http://insecure.example.com/api/glink")!)
+        ) { error in
+            XCTAssertEqual((error as? GlinkAPIError)?.code, "INVALID_BASE_URL")
+        }
+
+        // M9: path traversal or invalid chars in releaseFlow(username:slug:)
+        let badSegments = ["", "../admin", "a/b", "foo?bar", "foo#bar", "with space", String(repeating: "a", count: 65)]
+        for bad in badSegments {
+            XCTAssertThrowsError(
+                try GlinkConfiguration.releaseFlow(
+                    username: bad,
+                    slug: "valid-app_1",
+                    licenseKeyProvider: { nil },
+                    activationIDProvider: { nil }
+                ),
+                "Expected invalid username '\(bad)' to throw"
+            ) { error in
+                XCTAssertEqual((error as? GlinkAPIError)?.code, "INVALID_PATH_SEGMENT")
+            }
+
+            XCTAssertThrowsError(
+                try GlinkConfiguration.releaseFlow(
+                    username: "valid_user-1",
+                    slug: bad,
+                    licenseKeyProvider: { nil },
+                    activationIDProvider: { nil }
+                ),
+                "Expected invalid slug '\(bad)' to throw"
+            ) { error in
+                XCTAssertEqual((error as? GlinkAPIError)?.code, "INVALID_PATH_SEGMENT")
+            }
+        }
+    }
+}
+
+private actor RawUntrimmedTokenStore: GlinkTokenStorage {
+    private var token: String?
+
+    init(token: String?) {
+        self.token = token
+    }
+
+    func loadToken() async throws -> String? {
+        token
+    }
+
+    func saveToken(_ token: String) async throws {
+        self.token = token
+    }
+
+    func deleteToken() async throws {
+        self.token = nil
     }
 }
 

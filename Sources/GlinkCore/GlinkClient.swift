@@ -100,6 +100,49 @@ public enum GlinkValidator {
         return requestID
     }
 
+    /// Validates a ReleaseFlow `username` or `slug` path segment against `^[A-Za-z0-9_-]{1,64}$`.
+    public static func validatePathSegment(_ segment: String, label: String = "path segment") throws -> String {
+        let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else {
+            throw GlinkAPIError(
+                status: 400,
+                code: "INVALID_PATH_SEGMENT",
+                message: "Invalid \(label): must match ^[A-Za-z0-9_-]{1,64}$."
+            )
+        }
+        for scalar in trimmed.unicodeScalars {
+            let valid = (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)      // A-Z
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)      // a-z
+                || scalar.value == 0x2D                                // -
+                || scalar.value == 0x5F                                // _
+            if !valid {
+                throw GlinkAPIError(
+                    status: 400,
+                    code: "INVALID_PATH_SEGMENT",
+                    message: "Invalid \(label): must match ^[A-Za-z0-9_-]{1,64}$."
+                )
+            }
+        }
+        return trimmed
+    }
+
+    /// Validates a BFF `baseURL`: enforces HTTPS (or loopback HTTP), forbids embedded credentials,
+    /// and rejects query strings or fragments.
+    public static func validateBaseURL(_ url: URL) throws -> URL {
+        let validated = try validateSafeRemoteURL(url.absoluteString, errorCode: "INVALID_BASE_URL")
+        guard let components = URLComponents(url: validated, resolvingAgainstBaseURL: false),
+              components.query == nil,
+              components.fragment == nil else {
+            throw GlinkAPIError(
+                status: 400,
+                code: "INVALID_BASE_URL",
+                message: "Base URL must not contain a query or fragment."
+            )
+        }
+        return validated
+    }
+
     /// Ensures a remote URL uses `https://` (or loopback `http://localhost` / `127.0.0.1` / `::1`) without embedded credentials.
     public static func validateSafeRemoteURL(_ raw: String, errorCode: String = "INVALID_URL") throws -> URL {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -418,13 +461,27 @@ public actor GlinkClient {
     }
 
     public func signOutDesktop() async throws -> GlinkOkResponse {
+        let storedToken = (try? await configuration.tokenStore.loadToken())?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var extraHeaders: [String: String] = [:]
+        var includeAuth = true
+        if let storedToken, !storedToken.isEmpty {
+            extraHeaders["Authorization"] = "Bearer \(storedToken)"
+            includeAuth = false
+        }
+
         do {
-            let result: GlinkOkResponse = try await requestJSON(path: "/desktop/auth", method: "DELETE")
+            let result: GlinkOkResponse = try await requestJSON(
+                path: "/desktop/auth",
+                method: "DELETE",
+                extraHeaders: extraHeaders,
+                includeAuth: includeAuth
+            )
             try? await configuration.tokenStore.deleteToken()
             return result
-        } catch let error as GlinkAPIError where error.isUnauthorized {
+        } catch let error as GlinkAPIError where error.status == 401 {
             try? await configuration.tokenStore.deleteToken()
-            throw error
+            return GlinkOkResponse(ok: true)
         }
     }
 
@@ -580,10 +637,7 @@ public actor GlinkClient {
         extraHeaders: [String: String],
         includeAuth: Bool
     ) async throws -> Response {
-        _ = try GlinkValidator.validateSafeRemoteURL(
-            configuration.baseURL.absoluteString,
-            errorCode: "INVALID_BASE_URL"
-        )
+        _ = try GlinkValidator.validateBaseURL(configuration.baseURL)
 
         let url = try buildURL(path: path, queryItems: queryItems)
         var request = URLRequest(url: url)
@@ -613,9 +667,11 @@ public actor GlinkClient {
             }
 
             if !hasAuthorizationHeader,
-               let desktopToken = try? await configuration.tokenStore.loadToken(),
-               !desktopToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                request.setValue("Bearer \(desktopToken)", forHTTPHeaderField: "Authorization")
+               let rawDesktopToken = try? await configuration.tokenStore.loadToken() {
+                let desktopToken = rawDesktopToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !desktopToken.isEmpty {
+                    request.setValue("Bearer \(desktopToken)", forHTTPHeaderField: "Authorization")
+                }
             }
         }
 
@@ -640,6 +696,11 @@ public actor GlinkClient {
             throw parseError(status: httpResponse.statusCode, data: data, response: httpResponse)
         }
 
+        if (httpResponse.statusCode == 204 || data.isEmpty),
+           let empty = GlinkOkResponse(ok: true) as? Response {
+            return empty
+        }
+
         do {
             return try decoder.decode(Response.self, from: data)
         } catch {
@@ -652,11 +713,15 @@ public actor GlinkClient {
     }
 
     private func buildURL(path: String, queryItems: [URLQueryItem]) throws -> URL {
-        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
-        let combinedString = configuration.baseURL.absoluteString + normalizedPath
-        guard var components = URLComponents(string: combinedString) else {
+        guard var components = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else {
             throw GlinkAPIError(status: 400, code: "INVALID_URL", message: "Failed to build request URL.")
         }
+        guard components.query == nil, components.fragment == nil else {
+            throw GlinkAPIError(status: 400, code: "INVALID_BASE_URL", message: "Base URL must not contain a query or fragment.")
+        }
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let basePath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+        components.path = basePath + normalizedPath
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }

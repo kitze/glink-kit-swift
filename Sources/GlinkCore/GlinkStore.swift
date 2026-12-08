@@ -33,6 +33,7 @@ public final class GlinkStore {
     public var errorMessage: String?
 
     private var oauthTask: Task<GlinkAccountProfile, Error>?
+    private var oauthGeneration: UInt64 = 0
 
     public init(configuration: GlinkConfiguration) {
         self.configuration = configuration
@@ -768,6 +769,8 @@ public final class GlinkStore {
         timeout: Duration = .seconds(300)
     ) async throws -> GlinkAccountProfile {
         cancelConnectGlinkAccount()
+        oauthGeneration &+= 1
+        let generation = oauthGeneration
         oauthInProgress = true
         errorMessage = nil
 
@@ -798,7 +801,7 @@ public final class GlinkStore {
 
                 let poll = try await self.client.pollDesktopOAuth(pollToken: start.pollToken)
                 switch poll.status {
-                case .pending:
+                case .pending, .unknown:
                     continue
                 case .completed:
                     let refreshed = await self.refreshStatus()
@@ -824,21 +827,27 @@ public final class GlinkStore {
 
         self.oauthTask = task
         defer {
-            self.oauthInProgress = false
-            self.oauthTask = nil
+            if self.oauthGeneration == generation {
+                self.oauthInProgress = false
+                self.oauthTask = nil
+            }
         }
 
         do {
             return try await task.value
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
-            self.errorMessage = error.localizedDescription
+            if error is CancellationError || Task.isCancelled || task.isCancelled || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            if self.oauthGeneration == generation {
+                self.errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
     public func cancelConnectGlinkAccount() {
+        oauthGeneration &+= 1
         oauthTask?.cancel()
         oauthTask = nil
         oauthInProgress = false

@@ -26,13 +26,14 @@ public struct GlinkConfiguration: Sendable {
     public init(
         baseURL: URL,
         authHeadersProvider: (@Sendable () async -> [String: String])? = nil,
-        tokenStore: any GlinkTokenStorage = GlinkKeychainTokenStore(service: "so.glink.kit"),
+        tokenStore: any GlinkTokenStorage = GlinkKeychainTokenStore(service: GlinkConfiguration.defaultKeychainService()),
         deepLinkScheme: String? = nil,
         deviceName: String = GlinkConfiguration.defaultDeviceName(),
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
-    ) {
-        self.baseURL = Self.stripTrailingSlash(from: baseURL)
+    ) throws {
+        let validatedBaseURL = try GlinkValidator.validateBaseURL(baseURL)
+        self.baseURL = Self.stripTrailingSlash(from: validatedBaseURL)
         self.authHeadersProvider = authHeadersProvider
         self.tokenStore = tokenStore
         self.deepLinkScheme = deepLinkScheme?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -46,6 +47,7 @@ public struct GlinkConfiguration: Sendable {
     ///
     /// Configures `baseURL` to `https://releaseflow.net/api/glink/{username}/{slug}` and injects
     /// `X-ReleaseFlow-License-Key` and `X-ReleaseFlow-Activation-Id` headers on BFF requests.
+    /// Validates `username` and `slug` against `^[A-Za-z0-9_-]{1,64}$` to prevent path traversal.
     public static func releaseFlow(
         username: String,
         slug: String,
@@ -57,21 +59,25 @@ public struct GlinkConfiguration: Sendable {
         deviceName: String = GlinkConfiguration.defaultDeviceName(),
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
-    ) -> GlinkConfiguration {
-        let safeUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safeSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+    ) throws -> GlinkConfiguration {
+        let safeUsername = try GlinkValidator.validatePathSegment(username, label: "username")
+        let safeSlug = try GlinkValidator.validatePathSegment(slug, label: "slug")
+        let validatedOrigin = try GlinkValidator.validateBaseURL(baseOrigin)
 
-        let endpointURL = baseOrigin
-            .appending(path: "api", directoryHint: .isDirectory)
-            .appending(path: "glink", directoryHint: .isDirectory)
-            .appending(path: safeUsername, directoryHint: .isDirectory)
-            .appending(path: safeSlug, directoryHint: .notDirectory)
+        guard var components = URLComponents(url: validatedOrigin, resolvingAgainstBaseURL: false) else {
+            throw GlinkAPIError(status: 400, code: "INVALID_BASE_URL", message: "Invalid base origin URL.")
+        }
+        let originPath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+        components.path = "\(originPath)/api/glink/\(safeUsername)/\(safeSlug)"
+        guard let endpointURL = components.url else {
+            throw GlinkAPIError(status: 400, code: "INVALID_BASE_URL", message: "Failed to construct ReleaseFlow endpoint URL.")
+        }
 
         let resolvedTokenStore = tokenStore ?? GlinkKeychainTokenStore(
             service: "net.releaseflow.glink.\(safeUsername).\(safeSlug)"
         )
 
-        return GlinkConfiguration(
+        return try GlinkConfiguration(
             baseURL: endpointURL,
             authHeadersProvider: {
                 var headers: [String: String] = [:]
@@ -91,6 +97,10 @@ public struct GlinkConfiguration: Sendable {
             openExternalURL: openExternalURL,
             urlSession: urlSession
         )
+    }
+
+    public static func defaultKeychainService() -> String {
+        "\(Bundle.main.bundleIdentifier ?? "so.glink.kit").glink"
     }
 
     public static func defaultDeviceName() -> String {
