@@ -16,4 +16,4 @@ Reusable native Apple Swift 6 / SwiftUI package (`macOS 14+`, `iOS 17+`, `swift-
 4. **Never follow 3xx redirects** — `GlinkNoRedirectDelegate` blocks automatic redirects on both BFF and upload sessions.
 5. **Presigned PUT isolation** — never send `Authorization`, `X-ReleaseFlow-*`, `X-Requested-With`, or cookies to presigned `uploadUrl` targets.
 6. **Seen vs. Manual Read** — viewing changelogs or opening threads marks `seen` only; never auto-mark `read`.
-7. **Build & Test on Mac Studio** — `cachy` does not have `swift` installed; rsync to Mac Studio (`studio:~/agent-work/builds/glink-kit-swift/`) and run `swift build && swift test`.
+7. **Build & Test on macOS** — requires Apple Silicon / macOS 14+ with Swift 6.0+; run `swift build && swift test`.

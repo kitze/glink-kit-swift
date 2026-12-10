@@ -553,13 +553,120 @@ public final class GlinkStore {
         )
     }
 
+    /// Maximum UTF-8 byte size for sanitized diagnostics attached to a report (32 KB).
+    public nonisolated static let maxDiagnosticsBytes: Int = 32 * 1024
+
+    /// Suffix appended when diagnostics are truncated to `maxDiagnosticsBytes`.
+    public nonisolated static let diagnosticsTruncationMarker: String = "\n... [truncated]"
+
     /// Whether the configured client supplies an opt-in diagnostics provider.
     public var hasDiagnosticsProvider: Bool {
         configuration.diagnosticsProvider != nil
     }
 
-    /// Runs `configuration.diagnosticsProvider` off the main thread on a utility background task.
-    /// Returns a trimmed non-empty string, or `nil` when unconfigured, empty, or cancelled.
+    /// Sanitizes raw diagnostics text by redacting home directory usernames (`/Users/<name>/`, `/home/<name>/`),
+    /// email addresses, and common secret/token prefixes (`glk_`, `sk-`, `ghp_`, `gho_`, `Bearer <token>`),
+    /// then capping the UTF-8 byte length at `maxBytes` (default 32 KB) with a truncation marker.
+    ///
+    /// Idempotent: running this again on already-sanitized output returns the same string.
+    public nonisolated static func sanitizeDiagnostics(
+        _ raw: String,
+        maxBytes: Int = maxDiagnosticsBytes
+    ) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, maxBytes > 0 else {
+            return nil
+        }
+
+        var sanitized = trimmed
+
+        // 1. Redact macOS/Linux home directory usernames: /Users/<name> and /home/<name>
+        sanitized = sanitized.replacing(
+            #/(^|[^A-Za-z0-9._-])(/Users/|/home/)(?!\[REDACTED\](?=[/\s"'`<>|;,)\]]|$))[^/\s"'`<>|;,)\]]+/#
+        ) { match in
+            "\(match.output.1)\(match.output.2)[REDACTED]"
+        }
+
+        // 2. Redact Authorization Bearer tokens (case-insensitive, single-line)
+        sanitized = sanitized.replacing(
+            #/(?i)\b(Bearer)([ \t]+)(?!\[REDACTED\](?=[\s"'`,;)}\]]|$))[^\s"'`,;)}\]]+/#
+        ) { match in
+            "\(match.output.1)\(match.output.2)[REDACTED]"
+        }
+
+        // 3. Redact common secret token prefixes (glk_, sk-, ghp_, gho_)
+        sanitized = sanitized.replacing(
+            #/(^|[^A-Za-z0-9_-])(?:glk_|sk-|ghp_|gho_)[A-Za-z0-9._-]{2,}[A-Za-z0-9_-]/#
+        ) { match in
+            "\(match.output.1)[REDACTED_TOKEN]"
+        }
+
+        // 4. Redact email addresses
+        sanitized = sanitized.replacing(
+            #/(^|[^A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/#
+        ) { match in
+            "\(match.output.1)[REDACTED_EMAIL]"
+        }
+
+        let capped = truncateToUTF8Bytes(sanitized, maxBytes: maxBytes)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return capped.isEmpty ? nil : capped
+    }
+
+    private nonisolated static func truncateToUTF8Bytes(_ string: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard string.utf8.count > maxBytes else { return string }
+
+        let marker = diagnosticsTruncationMarker
+        let markerBytes = marker.utf8.count
+        guard maxBytes > markerBytes else {
+            return prefixFittingUTF8Bytes(string, maxBytes: maxBytes)
+        }
+
+        let prefixBudget = maxBytes - markerBytes
+        var truncated = prefixFittingUTF8Bytes(string, maxBytes: prefixBudget)
+        while let last = truncated.last, last.isWhitespace || last.isNewline {
+            truncated.removeLast()
+        }
+        return truncated + marker
+    }
+
+    private nonisolated static func prefixFittingUTF8Bytes(_ string: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard string.utf8.count > maxBytes else { return string }
+
+        var byteCount = 0
+        var endIndex = string.startIndex
+        for index in string.indices {
+            let charBytes = string[index].utf8.count
+            if byteCount + charBytes > maxBytes {
+                break
+            }
+            byteCount += charBytes
+            endIndex = string.index(after: index)
+        }
+        return String(string[..<endIndex])
+    }
+
+    private nonisolated static func longestBacktickRun(in text: String) -> Int {
+        var longest = 0
+        var current = 0
+        for scalar in text.unicodeScalars {
+            if scalar == "`" {
+                current += 1
+                if current > longest {
+                    longest = current
+                }
+            } else {
+                current = 0
+            }
+        }
+        return longest
+    }
+
+    /// Runs `configuration.diagnosticsProvider` off the main thread on a utility background task,
+    /// applying built-in PII/secret redaction and the 32 KB cap.
+    /// Returns a sanitized non-empty string, or `nil` when unconfigured, empty, or cancelled.
     public func collectDiagnostics() async -> String? {
         guard let provider = configuration.diagnosticsProvider else {
             return nil
@@ -568,8 +675,7 @@ public final class GlinkStore {
             guard !Task.isCancelled else { return nil }
             guard let raw = await provider() else { return nil }
             guard !Task.isCancelled else { return nil }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            return Self.sanitizeDiagnostics(raw)
         }
         return await withTaskCancellationHandler {
             await detached.value
@@ -585,7 +691,8 @@ public final class GlinkStore {
               !rawDiagnostics.isEmpty else {
             return trimmedContent
         }
-        let fence = rawDiagnostics.contains("```") ? "````" : "```"
+        let fenceLength = max(3, Self.longestBacktickRun(in: rawDiagnostics) + 1)
+        let fence = String(repeating: "`", count: fenceLength)
         return "\(trimmedContent)\n\n---\n### Diagnostics\n\(fence)\n\(rawDiagnostics)\n\(fence)"
     }
 
@@ -605,9 +712,9 @@ public final class GlinkStore {
 
         let resolvedDiagnostics: String?
         if includeDiagnostics {
-            if let precollected = precollectedDiagnostics?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !precollected.isEmpty {
-                resolvedDiagnostics = precollected
+            if let precollected = precollectedDiagnostics {
+                // Always honor the exact previewed/approved snapshot without re-collecting un-previewed data.
+                resolvedDiagnostics = Self.sanitizeDiagnostics(precollected)
             } else {
                 resolvedDiagnostics = await collectDiagnostics()
             }

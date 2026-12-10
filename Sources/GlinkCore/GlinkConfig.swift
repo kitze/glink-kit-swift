@@ -23,7 +23,9 @@ public struct GlinkConfiguration: Sendable {
     /// Optional release app slug (`^[A-Za-z0-9._-]{1,64}$`) forwarded as `?app=...` when fetching changelogs.
     public let appSlug: String?
 
-    /// Optional async provider collecting sanitized diagnostics off the main thread when the user opts in on report submission.
+    /// Optional async provider collecting diagnostics off the main thread when the user opts in on report submission.
+    /// `GlinkStore` automatically redacts common PII/secrets (home directories, email addresses, and common token prefixes)
+    /// and caps output at 32 KB before previewing or attaching diagnostics to a report.
     public let diagnosticsProvider: (@Sendable () async -> String?)?
 
     /// Optional custom external URL opener (defaults to `NSWorkspace.shared.open` on macOS / `UIApplication.shared.open` on iOS in `GlinkStore`).

@@ -10,6 +10,7 @@ public struct GlinkReportSheet: View {
     @Bindable private var store: GlinkStore
 
     private let initialCategoryName: String?
+    internal let initialIncludeDiagnostics: Bool
     private let metadataProvider: (@Sendable () -> [String: GlinkJSONValue])?
     private let onSubmitted: ((GlinkCreatedRequest) -> Void)?
 
@@ -31,12 +32,13 @@ public struct GlinkReportSheet: View {
     public init(
         store: GlinkStore,
         initialCategoryName: String? = nil,
-        includeDiagnosticsByDefault: Bool = true,
+        includeDiagnosticsByDefault: Bool = false,
         metadataProvider: (@Sendable () -> [String: GlinkJSONValue])? = nil,
         onSubmitted: ((GlinkCreatedRequest) -> Void)? = nil
     ) {
         self.store = store
         self.initialCategoryName = initialCategoryName
+        self.initialIncludeDiagnostics = includeDiagnosticsByDefault
         self._includeDiagnostics = State(initialValue: includeDiagnosticsByDefault)
         self.metadataProvider = metadataProvider
         self.onSubmitted = onSubmitted
@@ -389,18 +391,32 @@ public struct GlinkReportSheet: View {
         }
     }
 
-    private func preferredCategoryID() -> String? {
-        guard let target = initialCategoryName?.trimmingCharacters(in: .whitespacesAndNewlines),
+    /// Resolves the preferred category ID for `targetName`, preferring an exact case-insensitive match
+    /// before falling back to a case-insensitive substring match.
+    public nonisolated static func preferredCategoryID(
+        matching targetName: String?,
+        in categories: [GlinkCategory]
+    ) -> String? {
+        guard let target = targetName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !target.isEmpty else {
             return nil
         }
-        if let exact = categories.first(where: { $0.name.caseInsensitiveCompare(target) == .orderedSame }) {
+        if let exact = categories.first(where: {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(target) == .orderedSame
+        }) {
             return exact.id
         }
-        if let partial = categories.first(where: { $0.name.localizedCaseInsensitiveContains(target) }) {
+        if let partial = categories.first(where: {
+            $0.name.localizedCaseInsensitiveContains(target)
+        }) {
             return partial.id
         }
         return nil
+    }
+
+    private func preferredCategoryID() -> String? {
+        Self.preferredCategoryID(matching: initialCategoryName, in: categories)
     }
 
     #if canImport(AppKit)
@@ -503,6 +519,12 @@ public struct GlinkReportSheet: View {
         diagnosticsPreviewTask = nil
         isLoadingDiagnosticsPreview = false
 
+        let precollectedSnapshot: String? = if includeDiagnostics && didAttemptDiagnosticsPreview {
+            diagnosticsPreviewText ?? ""
+        } else {
+            nil
+        }
+
         localError = nil
         do {
             let created = try await store.submitReport(
@@ -512,7 +534,7 @@ public struct GlinkReportSheet: View {
                 imageIds: attachments.map(\.imageId),
                 meta: metadataProvider?(),
                 includeDiagnostics: includeDiagnostics,
-                precollectedDiagnostics: includeDiagnostics ? diagnosticsPreviewText : nil
+                precollectedDiagnostics: precollectedSnapshot
             )
             title = ""
             details = ""
