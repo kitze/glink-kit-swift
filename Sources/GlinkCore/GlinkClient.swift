@@ -127,6 +127,34 @@ public enum GlinkValidator {
         return trimmed
     }
 
+    /// Validates a release channel or app scope slug against `^[A-Za-z0-9._-]{1,64}$` (excluding `.` and `..`).
+    public static func validateScopeSlug(_ slug: String, label: String = "slug") throws -> String {
+        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64, trimmed != ".", trimmed != ".." else {
+            throw GlinkAPIError(
+                status: 400,
+                code: "INVALID_SCOPE_SLUG",
+                message: "Invalid \(label): must match ^[A-Za-z0-9._-]{1,64}$."
+            )
+        }
+        for scalar in trimmed.unicodeScalars {
+            let valid = (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)      // A-Z
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)      // a-z
+                || scalar.value == 0x2E                                // .
+                || scalar.value == 0x2D                                // -
+                || scalar.value == 0x5F                                // _
+            if !valid {
+                throw GlinkAPIError(
+                    status: 400,
+                    code: "INVALID_SCOPE_SLUG",
+                    message: "Invalid \(label): must match ^[A-Za-z0-9._-]{1,64}$."
+                )
+            }
+        }
+        return trimmed
+    }
+
     /// Validates a BFF `baseURL`: enforces HTTPS (or loopback HTTP), forbids embedded credentials,
     /// and rejects query strings or fragments.
     public static func validateBaseURL(_ url: URL) throws -> URL {
@@ -262,11 +290,35 @@ public actor GlinkClient {
         try await requestJSON(path: "/status", method: "GET")
     }
 
-    public func getChangelogs(limit: Int? = nil) async throws -> GlinkChangelogsResponse {
+    public func getChangelogs(
+        limit: Int? = nil,
+        channelSlug: String? = nil,
+        appSlug: String? = nil
+    ) async throws -> GlinkChangelogsResponse {
         var queryItems: [URLQueryItem] = []
         if let limit {
             queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
         }
+        let resolvedChannel: String?
+        if let channelSlug {
+            resolvedChannel = try GlinkValidator.validateScopeSlug(channelSlug, label: "channelSlug")
+        } else {
+            resolvedChannel = configuration.channelSlug
+        }
+        if let resolvedChannel {
+            queryItems.append(URLQueryItem(name: "channel", value: resolvedChannel))
+        }
+
+        let resolvedApp: String?
+        if let appSlug {
+            resolvedApp = try GlinkValidator.validateScopeSlug(appSlug, label: "appSlug")
+        } else {
+            resolvedApp = configuration.appSlug
+        }
+        if let resolvedApp {
+            queryItems.append(URLQueryItem(name: "app", value: resolvedApp))
+        }
+
         return try await requestJSON(path: "/changelogs", method: "GET", queryItems: queryItems)
     }
 

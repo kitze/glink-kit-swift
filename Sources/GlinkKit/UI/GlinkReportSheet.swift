@@ -9,6 +9,7 @@ public struct GlinkReportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable private var store: GlinkStore
 
+    private let initialCategoryName: String?
     private let metadataProvider: (@Sendable () -> [String: GlinkJSONValue])?
     private let onSubmitted: ((GlinkCreatedRequest) -> Void)?
 
@@ -16,6 +17,12 @@ public struct GlinkReportSheet: View {
     @State private var title: String = ""
     @State private var details: String = ""
     @State private var attachments: [GlinkUploadedAttachment] = []
+    @State private var includeDiagnostics: Bool
+    @State private var isDiagnosticsPreviewExpanded: Bool = false
+    @State private var isLoadingDiagnosticsPreview: Bool = false
+    @State private var diagnosticsPreviewText: String?
+    @State private var didAttemptDiagnosticsPreview: Bool = false
+    @State private var diagnosticsPreviewTask: Task<Void, Never>?
     @State private var isFileImporterPresented: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var isUploading: Bool = false
@@ -23,10 +30,14 @@ public struct GlinkReportSheet: View {
 
     public init(
         store: GlinkStore,
+        initialCategoryName: String? = nil,
+        includeDiagnosticsByDefault: Bool = true,
         metadataProvider: (@Sendable () -> [String: GlinkJSONValue])? = nil,
         onSubmitted: ((GlinkCreatedRequest) -> Void)? = nil
     ) {
         self.store = store
+        self.initialCategoryName = initialCategoryName
+        self._includeDiagnostics = State(initialValue: includeDiagnosticsByDefault)
         self.metadataProvider = metadataProvider
         self.onSubmitted = onSubmitted
     }
@@ -95,6 +106,10 @@ public struct GlinkReportSheet: View {
                         }
 
                         attachmentsSection
+
+                        if store.hasDiagnosticsProvider {
+                            diagnosticsSection
+                        }
                     }
 
                     if let localError {
@@ -141,7 +156,7 @@ public struct GlinkReportSheet: View {
             .padding(.vertical, 12)
         }
         #if os(macOS)
-        .frame(width: 460, height: 460)
+        .frame(width: 460, height: store.hasDiagnosticsProvider ? 500 : 460)
         #else
         .frame(minWidth: 320, minHeight: 420)
         #endif
@@ -165,6 +180,18 @@ public struct GlinkReportSheet: View {
         }
         .onChange(of: store.status?.categories) { _, _ in
             syncDefaultCategory()
+        }
+        .onChange(of: includeDiagnostics) { _, isIncluded in
+            if !isIncluded {
+                isDiagnosticsPreviewExpanded = false
+                diagnosticsPreviewTask?.cancel()
+                diagnosticsPreviewTask = nil
+                isLoadingDiagnosticsPreview = false
+            }
+        }
+        .onDisappear {
+            diagnosticsPreviewTask?.cancel()
+            diagnosticsPreviewTask = nil
         }
     }
 
@@ -269,12 +296,111 @@ public struct GlinkReportSheet: View {
         }
     }
 
-    private func syncDefaultCategory() {
-        if selectedCategoryId.isEmpty, let first = categories.first {
-            selectedCategoryId = first.id
-        } else if !selectedCategoryId.isEmpty, !categories.contains(where: { $0.id == selectedCategoryId }), let first = categories.first {
-            selectedCategoryId = first.id
+    private var diagnosticsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Toggle("Include sanitized diagnostics", isOn: $includeDiagnostics)
+                    #if os(macOS)
+                    .toggleStyle(.checkbox)
+                    #endif
+                    .font(.caption)
+                    .disabled(store.isSubmitting)
+
+                Spacer()
+
+                if includeDiagnostics {
+                    Button(isDiagnosticsPreviewExpanded ? "Hide preview" : "Preview diagnostics") {
+                        toggleDiagnosticsPreview()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .disabled(store.isSubmitting || isLoadingDiagnosticsPreview)
+                }
+            }
+
+            if includeDiagnostics && isDiagnosticsPreviewExpanded {
+                Group {
+                    if isLoadingDiagnosticsPreview {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Collecting diagnostics...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(8)
+                    } else if let preview = diagnosticsPreviewText, !preview.isEmpty {
+                        ScrollView {
+                            Text(preview)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(8)
+                        }
+                        .frame(maxHeight: 110)
+                    } else if didAttemptDiagnosticsPreview {
+                        Text("No diagnostics available.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(8)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+            }
         }
+    }
+
+    private func toggleDiagnosticsPreview() {
+        if isDiagnosticsPreviewExpanded {
+            isDiagnosticsPreviewExpanded = false
+            diagnosticsPreviewTask?.cancel()
+            diagnosticsPreviewTask = nil
+            isLoadingDiagnosticsPreview = false
+            return
+        }
+
+        isDiagnosticsPreviewExpanded = true
+        guard !didAttemptDiagnosticsPreview, !isLoadingDiagnosticsPreview else { return }
+
+        isLoadingDiagnosticsPreview = true
+        diagnosticsPreviewTask?.cancel()
+        diagnosticsPreviewTask = Task {
+            let collected = await store.collectDiagnostics()
+            guard !Task.isCancelled else { return }
+            diagnosticsPreviewText = collected
+            didAttemptDiagnosticsPreview = true
+            isLoadingDiagnosticsPreview = false
+            diagnosticsPreviewTask = nil
+        }
+    }
+
+    private func syncDefaultCategory() {
+        guard !categories.isEmpty else { return }
+        if selectedCategoryId.isEmpty {
+            if let preferred = preferredCategoryID() {
+                selectedCategoryId = preferred
+            } else if let first = categories.first {
+                selectedCategoryId = first.id
+            }
+        } else if !categories.contains(where: { $0.id == selectedCategoryId }) {
+            selectedCategoryId = preferredCategoryID() ?? categories.first?.id ?? ""
+        }
+    }
+
+    private func preferredCategoryID() -> String? {
+        guard let target = initialCategoryName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !target.isEmpty else {
+            return nil
+        }
+        if let exact = categories.first(where: { $0.name.caseInsensitiveCompare(target) == .orderedSame }) {
+            return exact.id
+        }
+        if let partial = categories.first(where: { $0.name.localizedCaseInsensitiveContains(target) }) {
+            return partial.id
+        }
+        return nil
     }
 
     #if canImport(AppKit)
@@ -373,6 +499,10 @@ public struct GlinkReportSheet: View {
         let trimmedDetails = details.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty, !trimmedDetails.isEmpty else { return }
 
+        diagnosticsPreviewTask?.cancel()
+        diagnosticsPreviewTask = nil
+        isLoadingDiagnosticsPreview = false
+
         localError = nil
         do {
             let created = try await store.submitReport(
@@ -380,11 +510,16 @@ public struct GlinkReportSheet: View {
                 content: trimmedDetails,
                 categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
                 imageIds: attachments.map(\.imageId),
-                meta: metadataProvider?()
+                meta: metadataProvider?(),
+                includeDiagnostics: includeDiagnostics,
+                precollectedDiagnostics: includeDiagnostics ? diagnosticsPreviewText : nil
             )
             title = ""
             details = ""
             attachments = []
+            diagnosticsPreviewText = nil
+            didAttemptDiagnosticsPreview = false
+            isDiagnosticsPreviewExpanded = false
             onSubmitted?(created)
             dismiss()
         } catch {

@@ -221,9 +221,12 @@ import SwiftUI
 let glinkConfig = try GlinkConfiguration.releaseFlow(
     username: "kitze",
     slug: "supermac",
+    channelSlug: "stable",
+    appSlug: "supermac-mac",
     licenseKeyProvider: { await LicenseStore.shared.licenseKey },
     activationIDProvider: { await LicenseStore.shared.activationID },
-    deepLinkScheme: "supermac"
+    deepLinkScheme: "supermac",
+    diagnosticsProvider: { await AppDiagnostics.collectAsync() }
 )
 
 @MainActor

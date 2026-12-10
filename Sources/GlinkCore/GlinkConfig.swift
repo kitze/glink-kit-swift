@@ -17,6 +17,15 @@ public struct GlinkConfiguration: Sendable {
     /// Human-readable device name sent during desktop OTP authentication.
     public let deviceName: String
 
+    /// Optional release channel slug (`^[A-Za-z0-9._-]{1,64}$`) forwarded as `?channel=...` when fetching changelogs.
+    public let channelSlug: String?
+
+    /// Optional release app slug (`^[A-Za-z0-9._-]{1,64}$`) forwarded as `?app=...` when fetching changelogs.
+    public let appSlug: String?
+
+    /// Optional async provider collecting sanitized diagnostics off the main thread when the user opts in on report submission.
+    public let diagnosticsProvider: (@Sendable () async -> String?)?
+
     /// Optional custom external URL opener (defaults to `NSWorkspace.shared.open` on macOS / `UIApplication.shared.open` on iOS in `GlinkStore`).
     public let openExternalURL: (@Sendable (URL) async -> Void)?
 
@@ -29,6 +38,9 @@ public struct GlinkConfiguration: Sendable {
         tokenStore: any GlinkTokenStorage = GlinkKeychainTokenStore(service: GlinkConfiguration.defaultKeychainService()),
         deepLinkScheme: String? = nil,
         deviceName: String = GlinkConfiguration.defaultDeviceName(),
+        channelSlug: String? = nil,
+        appSlug: String? = nil,
+        diagnosticsProvider: (@Sendable () async -> String?)? = nil,
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
     ) throws {
@@ -39,6 +51,9 @@ public struct GlinkConfiguration: Sendable {
         self.deepLinkScheme = deepLinkScheme?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDevice = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.deviceName = trimmedDevice.isEmpty ? Self.defaultDeviceName() : trimmedDevice
+        self.channelSlug = try channelSlug.map { try GlinkValidator.validateScopeSlug($0, label: "channelSlug") }
+        self.appSlug = try appSlug.map { try GlinkValidator.validateScopeSlug($0, label: "appSlug") }
+        self.diagnosticsProvider = diagnosticsProvider
         self.openExternalURL = openExternalURL
         self.urlSession = urlSession
     }
@@ -47,16 +62,20 @@ public struct GlinkConfiguration: Sendable {
     ///
     /// Configures `baseURL` to `https://releaseflow.net/api/glink/{username}/{slug}` and injects
     /// `X-ReleaseFlow-License-Key` and `X-ReleaseFlow-Activation-Id` headers on BFF requests.
-    /// Validates `username` and `slug` against `^[A-Za-z0-9_-]{1,64}$` to prevent path traversal.
+    /// Validates `username` and `slug` against `^[A-Za-z0-9_-]{1,64}$` to prevent path traversal,
+    /// and validates optional `channelSlug` and `appSlug` against `^[A-Za-z0-9._-]{1,64}$`.
     public static func releaseFlow(
         username: String,
         slug: String,
         baseOrigin: URL = URL(string: "https://releaseflow.net")!,
-        licenseKeyProvider: @escaping @Sendable () async -> String?,
-        activationIDProvider: @escaping @Sendable () async -> String?,
+        channelSlug: String? = nil,
+        appSlug: String? = nil,
+        licenseKeyProvider: @escaping @Sendable () async -> String? = { nil },
+        activationIDProvider: @escaping @Sendable () async -> String? = { nil },
         tokenStore: (any GlinkTokenStorage)? = nil,
         deepLinkScheme: String? = nil,
         deviceName: String = GlinkConfiguration.defaultDeviceName(),
+        diagnosticsProvider: (@Sendable () async -> String?)? = nil,
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
     ) throws -> GlinkConfiguration {
@@ -94,6 +113,9 @@ public struct GlinkConfiguration: Sendable {
             tokenStore: resolvedTokenStore,
             deepLinkScheme: deepLinkScheme,
             deviceName: deviceName,
+            channelSlug: channelSlug,
+            appSlug: appSlug,
+            diagnosticsProvider: diagnosticsProvider,
             openExternalURL: openExternalURL,
             urlSession: urlSession
         )

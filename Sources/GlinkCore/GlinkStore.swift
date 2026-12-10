@@ -98,12 +98,20 @@ public final class GlinkStore {
     }
 
     @discardableResult
-    public func loadChangelogs(limit: Int? = nil) async -> [GlinkChangelog] {
+    public func loadChangelogs(
+        limit: Int? = nil,
+        channelSlug: String? = nil,
+        appSlug: String? = nil
+    ) async -> [GlinkChangelog] {
         isLoadingChangelogs = true
         defer { isLoadingChangelogs = false }
 
         do {
-            let response = try await client.getChangelogs(limit: limit)
+            let response = try await client.getChangelogs(
+                limit: limit,
+                channelSlug: channelSlug,
+                appSlug: appSlug
+            )
             self.changelogs = response.changelogs
             self.needsDesktopAuth = false
             self.errorMessage = nil
@@ -545,6 +553,42 @@ public final class GlinkStore {
         )
     }
 
+    /// Whether the configured client supplies an opt-in diagnostics provider.
+    public var hasDiagnosticsProvider: Bool {
+        configuration.diagnosticsProvider != nil
+    }
+
+    /// Runs `configuration.diagnosticsProvider` off the main thread on a utility background task.
+    /// Returns a trimmed non-empty string, or `nil` when unconfigured, empty, or cancelled.
+    public func collectDiagnostics() async -> String? {
+        guard let provider = configuration.diagnosticsProvider else {
+            return nil
+        }
+        let detached = Task.detached(priority: .utility) { () -> String? in
+            guard !Task.isCancelled else { return nil }
+            guard let raw = await provider() else { return nil }
+            guard !Task.isCancelled else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+    }
+
+    /// Appends an optional sanitized diagnostics block to a report body cleanly without breaking markdown fences.
+    public nonisolated static func composeReportContent(_ content: String, diagnostics: String?) -> String {
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawDiagnostics = diagnostics?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawDiagnostics.isEmpty else {
+            return trimmedContent
+        }
+        let fence = rawDiagnostics.contains("```") ? "````" : "```"
+        return "\(trimmedContent)\n\n---\n### Diagnostics\n\(fence)\n\(rawDiagnostics)\n\(fence)"
+    }
+
     @discardableResult
     public func submitReport(
         title: String,
@@ -552,16 +596,32 @@ public final class GlinkStore {
         categoryId: String? = nil,
         imageIds: [String] = [],
         meta: [String: GlinkJSONValue]? = nil,
-        emailProof: String? = nil
+        emailProof: String? = nil,
+        includeDiagnostics: Bool = false,
+        precollectedDiagnostics: String? = nil
     ) async throws -> GlinkCreatedRequest {
         isSubmitting = true
         defer { isSubmitting = false }
+
+        let resolvedDiagnostics: String?
+        if includeDiagnostics {
+            if let precollected = precollectedDiagnostics?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !precollected.isEmpty {
+                resolvedDiagnostics = precollected
+            } else {
+                resolvedDiagnostics = await collectDiagnostics()
+            }
+        } else {
+            resolvedDiagnostics = nil
+        }
+
+        let finalContent = Self.composeReportContent(content, diagnostics: resolvedDiagnostics)
 
         do {
             let created = try await client.createRequest(
                 GlinkCreateRequestInput(
                     title: title,
-                    content: content,
+                    content: finalContent,
                     categoryId: categoryId,
                     imageIds: imageIds.isEmpty ? nil : imageIds,
                     meta: meta,
