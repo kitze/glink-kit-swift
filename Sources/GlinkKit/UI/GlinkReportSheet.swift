@@ -2,9 +2,14 @@ import GlinkCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Spotlight / menu-ready Bug / Feature / Improvement report sheet supporting file picker,
-/// drag-and-drop (images & videos), macOS clipboard screenshot paste, attachment preview chips,
-/// and inline 2-step desktop OTP authentication when `store.needsDesktopAuth` is true.
+#if canImport(PhotosUI) && !os(macOS)
+import PhotosUI
+#endif
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Report form with attachments, desktop sign-in and reporting email verification.
 public struct GlinkReportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable private var store: GlinkStore
@@ -26,7 +31,12 @@ public struct GlinkReportSheet: View {
     @State private var diagnosticsPreviewTask: Task<Void, Never>?
     @State private var isFileImporterPresented: Bool = false
     @State private var isDropTargeted: Bool = false
-    @State private var isUploading: Bool = false
+    #if canImport(PhotosUI) && !os(macOS)
+    @State private var selectedPhoto: PhotosPickerItem?
+    #endif
+    @State private var verification: GlinkVerifyConfirm?
+    @State private var pendingUploads = 0
+    private var isUploading: Bool { pendingUploads > 0 }
     @State private var localError: String?
 
     public init(
@@ -48,10 +58,27 @@ public struct GlinkReportSheet: View {
         store.status?.categories ?? []
     }
 
+    private var emailProof: String? {
+        guard let verification, verification.expiresAt > Date(),
+              verification.email.caseInsensitiveCompare(store.status?.reportingEmail ?? "") == .orderedSame
+        else { return nil }
+        return verification.emailProof
+    }
+
     private var canSubmit: Bool {
-        !store.needsDesktopAuth
-            && !store.isSubmitting
-            && !isUploading
+        Self.canSubmit(
+            emailVerified: store.status?.emailVerified,
+            needsDesktopAuth: store.needsDesktopAuth,
+            busy: store.isSubmitting || isUploading,
+            title: title,
+            details: details
+        )
+    }
+
+    nonisolated static func canSubmit(
+        emailVerified: Bool?, needsDesktopAuth: Bool, busy: Bool, title: String, details: String
+    ) -> Bool {
+        emailVerified == true && !needsDesktopAuth && !busy
             && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -79,6 +106,15 @@ public struct GlinkReportSheet: View {
                             syncDefaultCategory()
                         }
                     } else {
+                        if store.status?.emailVerified == false {
+                            GlinkEmailVerificationCard(store: store, verification: $verification)
+                                .id(store.status?.reportingEmail)
+                        } else if store.status == nil && !store.isLoadingStatus {
+                            Button("Retry loading report settings") {
+                                Task { await store.refreshStatus() }
+                            }
+                        }
+
                         if !categories.isEmpty {
                             categoryPicker
                         }
@@ -180,6 +216,8 @@ public struct GlinkReportSheet: View {
             }
             syncDefaultCategory()
         }
+        .onChange(of: store.status?.reportingEmail) { _, _ in verification = nil }
+        .onChange(of: store.needsDesktopAuth) { _, _ in verification = nil }
         .onChange(of: store.status?.categories) { _, _ in
             syncDefaultCategory()
         }
@@ -257,6 +295,39 @@ public struct GlinkReportSheet: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
+            #if canImport(PhotosUI) && !os(macOS)
+            PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                Label("Choose from Photos", systemImage: "photo.on.rectangle")
+            }
+            .onChange(of: selectedPhoto) { _, item in
+                guard let item else { return }
+                selectedPhoto = nil
+                Task {
+                    await uploadImage { try await item.loadTransferable(type: Data.self) }
+                }
+            }
+            .disabled(isUploading || store.isSubmitting)
+            #endif
+            #if canImport(UIKit)
+            Button {
+                Task {
+                    await uploadImage {
+                        let pasteboard = UIPasteboard.general
+                        if let png = pasteboard.data(forPasteboardType: UTType.png.identifier) {
+                            return png
+                        }
+                        guard let image = pasteboard.image else {
+                            throw GlinkAPIError(status: 400, message: "No image found on the clipboard.")
+                        }
+                        return image.pngData()
+                    }
+                }
+            } label: {
+                Label("Paste Screenshot", systemImage: "doc.on.clipboard")
+            }
+            .disabled(isUploading || store.isSubmitting)
+            #endif
 
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -473,10 +544,28 @@ public struct GlinkReportSheet: View {
         return accepted
     }
 
-    private func uploadURLs(_ urls: [URL]) async {
-        isUploading = true
+    #if canImport(UIKit) || (canImport(PhotosUI) && !os(macOS))
+    private func uploadImage(load: () async throws -> Data?) async {
+        pendingUploads += 1
+        defer { pendingUploads -= 1 }
         localError = nil
-        defer { isUploading = false }
+        do {
+            guard let data = try await load() else {
+                localError = "Couldn’t load the image."
+                return
+            }
+            let image = try await GlinkReportImage.prepare(data)
+            await uploadRawData(data: image.data, fileName: image.fileName, mimeType: image.mimeType)
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+    #endif
+
+    private func uploadURLs(_ urls: [URL]) async {
+        pendingUploads += 1
+        localError = nil
+        defer { pendingUploads -= 1 }
 
         for url in urls {
             do {
@@ -484,7 +573,8 @@ public struct GlinkReportSheet: View {
                 let uploaded = try await store.uploadAttachment(
                     data: file.data,
                     fileName: file.fileName,
-                    mimeType: file.mimeType
+                    mimeType: file.mimeType,
+                    emailProof: emailProof
                 )
                 attachments.append(uploaded)
             } catch {
@@ -494,15 +584,16 @@ public struct GlinkReportSheet: View {
     }
 
     private func uploadRawData(data: Data, fileName: String, mimeType: String) async {
-        isUploading = true
+        pendingUploads += 1
         localError = nil
-        defer { isUploading = false }
+        defer { pendingUploads -= 1 }
 
         do {
             let uploaded = try await store.uploadAttachment(
                 data: data,
                 fileName: fileName,
-                mimeType: mimeType
+                mimeType: mimeType,
+                emailProof: emailProof
             )
             attachments.append(uploaded)
         } catch {
@@ -513,7 +604,7 @@ public struct GlinkReportSheet: View {
     private func submit() async {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDetails = details.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty, !trimmedDetails.isEmpty else { return }
+        guard canSubmit else { return }
 
         diagnosticsPreviewTask?.cancel()
         diagnosticsPreviewTask = nil
@@ -533,6 +624,7 @@ public struct GlinkReportSheet: View {
                 categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
                 imageIds: attachments.map(\.imageId),
                 meta: metadataProvider?(),
+                emailProof: emailProof,
                 includeDiagnostics: includeDiagnostics,
                 precollectedDiagnostics: precollectedSnapshot
             )
@@ -546,6 +638,98 @@ public struct GlinkReportSheet: View {
             dismiss()
         } catch {
             localError = error.localizedDescription
+        }
+    }
+}
+
+private struct GlinkEmailVerificationCard: View {
+    let store: GlinkStore
+    @Binding var verification: GlinkVerifyConfirm?
+    @State private var challengeId: String?
+    @State private var code = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Verify email to submit").font(.headline)
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+            }
+            if let email = store.status?.reportingEmail, !email.isEmpty {
+                Text(email).font(.caption).foregroundStyle(.secondary)
+            }
+            if challengeId != nil {
+                TextField("6-digit code", text: $code)
+                    .textFieldStyle(.roundedBorder)
+                    .textContentType(.oneTimeCode)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .onSubmit { Task { await confirm() } }
+            }
+            HStack {
+                Button(challengeId == nil ? "Send Code" : "Resend") {
+                    Task { await send() }
+                }
+                if verification != nil {
+                    Button("Refresh status") {
+                        Task { await refresh() }
+                    }
+                } else if challengeId != nil {
+                    Spacer()
+                    Button("Verify") { Task { await confirm() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!GlinkStore.isValidVerificationCode(code))
+                }
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+        .disabled(busy)
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func send() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        do {
+            challengeId = try await store.startEmailVerification().challengeId
+            verification = nil
+            code = ""
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func confirm() async {
+        guard !busy, let challengeId, GlinkStore.isValidVerificationCode(code) else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        do {
+            verification = try await store.confirmEmailVerification(challengeId: challengeId, code: code)
+            self.challengeId = nil
+            code = ""
+            if store.status?.emailVerified != true {
+                error = store.errorMessage ?? "Code accepted. Refresh status to continue."
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func refresh() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        if await store.refreshStatus()?.emailVerified != true {
+            error = store.errorMessage ?? "Email still unverified. Request a new code."
         }
     }
 }

@@ -866,6 +866,41 @@ public final class GlinkStore {
         }
     }
 
+    // MARK: - Reporting Email Verification
+
+    public func startEmailVerification() async throws -> GlinkVerifyStart {
+        do {
+            let challenge = try await client.startVerify()
+            errorMessage = nil
+            return challenge
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public nonisolated static func isValidVerificationCode(_ code: String) -> Bool {
+        code.utf8.count == 6 && code.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    @discardableResult
+    public func confirmEmailVerification(challengeId: String, code: String) async throws -> GlinkVerifyConfirm {
+        do {
+            guard Self.isValidVerificationCode(code) else {
+                throw GlinkAPIError(status: 400, message: "Enter the six-digit code.")
+            }
+            let result = try await client.confirmVerify(challengeId: challengeId, code: code)
+            guard result.verified else {
+                throw GlinkAPIError(status: 400, message: "Code not accepted. Try again.")
+            }
+            await refreshStatus()
+            return result
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
     // MARK: - Desktop Self-Service OTP Auth
 
     @discardableResult
