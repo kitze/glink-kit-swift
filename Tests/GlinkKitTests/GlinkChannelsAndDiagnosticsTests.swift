@@ -386,6 +386,44 @@ struct GlinkChannelsAndDiagnosticsTests {
         #expect(submittedContents.get() == ["Just text"])
     }
 
+    @Test("Diagnostics default to off for every configuration")
+    func configurationDiagnosticsDefaults() throws {
+        let host = try GlinkConfiguration(baseURL: URL(string: "https://example.com")!)
+        let intake = try GlinkConfiguration.intake(username: "owner", slug: "app", intakeKey: "test")
+        let releaseFlow = try GlinkConfiguration.releaseFlow(username: "owner", slug: "app")
+        #expect(!host.includeDiagnosticsByDefault)
+        #expect(!intake.includeDiagnosticsByDefault)
+        #expect(!releaseFlow.includeDiagnosticsByDefault)
+    }
+
+    @Test("Bell, popover and sheet inherit diagnostics unless explicitly overridden", arguments: [false, true])
+    @MainActor
+    func diagnosticsForwarding(configured: Bool) throws {
+        let intake = try GlinkConfiguration.intake(
+            username: "owner", slug: "app", intakeKey: "test",
+            tokenStore: GlinkMemoryTokenStore(), diagnosticsProvider: { "test" },
+            includeDiagnosticsByDefault: configured
+        )
+        let releaseFlow = try GlinkConfiguration.releaseFlow(
+            username: "owner", slug: "app", includeDiagnosticsByDefault: configured
+        )
+        #expect(intake.includeDiagnosticsByDefault == configured)
+        #expect(releaseFlow.includeDiagnosticsByDefault == configured)
+        let store = GlinkStore(configuration: intake)
+        let bell = GlinkBellButton(store: store)
+        #expect(bell.notificationsPopover.reportSheet.initialIncludeDiagnostics == configured)
+        #expect(GlinkNotificationsPopover(store: store).reportSheet.initialIncludeDiagnostics == configured)
+        #expect(GlinkReportSheet(store: store).initialIncludeDiagnostics == configured)
+
+        let override = !configured
+        let customBell = GlinkBellButton(store: store, autoLoadStatus: false, includeDiagnosticsByDefault: override)
+        let popover = GlinkNotificationsPopover(store: store, initialTab: .requests, includeDiagnosticsByDefault: override)
+        let sheet = GlinkReportSheet(store: store, initialCategoryName: "Bug", includeDiagnosticsByDefault: override)
+        #expect(customBell.notificationsPopover.reportSheet.initialIncludeDiagnostics == override)
+        #expect(popover.reportSheet.initialIncludeDiagnostics == override)
+        #expect(sheet.initialIncludeDiagnostics == override)
+    }
+
     @Test("collectDiagnostics redacts home dirs, emails, and common token prefixes idempotently")
     @MainActor
     func diagnosticsRedactsPIIAndSecrets() async throws {

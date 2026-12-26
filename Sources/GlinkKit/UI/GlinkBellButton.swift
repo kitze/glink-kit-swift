@@ -5,12 +5,22 @@ import SwiftUI
 public struct GlinkBellButton: View {
     @Bindable private var store: GlinkStore
     private let autoLoadStatus: Bool
+    private let includeDiagnosticsByDefault: Bool?
 
     @State private var isPopoverPresented: Bool = false
 
-    public init(store: GlinkStore, autoLoadStatus: Bool = true) {
+    public init(
+        store: GlinkStore,
+        autoLoadStatus: Bool = true,
+        includeDiagnosticsByDefault: Bool? = nil
+    ) {
         self.store = store
         self.autoLoadStatus = autoLoadStatus
+        self.includeDiagnosticsByDefault = includeDiagnosticsByDefault
+    }
+
+    var notificationsPopover: GlinkNotificationsPopover {
+        GlinkNotificationsPopover(store: store, includeDiagnosticsByDefault: includeDiagnosticsByDefault)
     }
 
     private var isEnabled: Bool {
@@ -44,7 +54,7 @@ public struct GlinkBellButton: View {
                 .foregroundStyle(.primary)
                 .accessibilityLabel(accessibilityLabel)
                 .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
-                    GlinkNotificationsPopover(store: store)
+                    notificationsPopover
                 }
             }
         }
