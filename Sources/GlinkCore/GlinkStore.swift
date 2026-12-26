@@ -15,6 +15,13 @@ public final class GlinkStore {
     public let client: GlinkClient
     public let configuration: GlinkConfiguration
 
+    public private(set) var digest: GlinkDigest?
+    public private(set) var nextReportsCursor: String?
+    public private(set) var submittedClaim: GlinkClaimLink?
+    private var checkedAt: String?
+    private var newsSince: Date?
+    private var reportsFilter: GlinkRequestStatusFilter = .all
+
     public private(set) var status: GlinkStatus?
     public private(set) var changelogs: [GlinkChangelog] = []
     public private(set) var requests: [GlinkRequestListItem] = []
@@ -82,12 +89,25 @@ public final class GlinkStore {
         hasDesktopSession = await client.hasDesktopToken()
 
         do {
-            let next = try await client.getStatus()
+            let next: GlinkStatus
+            if let settings = configuration.intakeSettings {
+                let key = settings.scope + "/since"
+                let since = UserDefaults.standard.string(forKey: key)
+                let result = try await client.getIntakeStatus(since: since)
+                checkedAt = result.checkedAt
+                if since == nil { UserDefaults.standard.set(result.checkedAt, forKey: key) }
+                if UserDefaults.standard.string(forKey: settings.scope + "/version") == nil {
+                    UserDefaults.standard.set(configuration.appVersion, forKey: settings.scope + "/version")
+                }
+                next = result.status
+            } else {
+                next = try await client.getStatus()
+            }
             self.status = next
             self.needsDesktopAuth = false
             self.errorMessage = nil
             return next
-        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized && !configuration.isIntake {
             self.needsDesktopAuth = true
             self.errorMessage = nil
             return nil
@@ -112,17 +132,21 @@ public final class GlinkStore {
                 channelSlug: channelSlug,
                 appSlug: appSlug
             )
+            if let settings = configuration.intakeSettings {
+                newsSince = UserDefaults.standard.string(forKey: settings.scope + "/since")
+                    .flatMap(GlinkJSONCoding.parseISO8601)
+            }
             self.changelogs = response.changelogs
             self.needsDesktopAuth = false
             self.errorMessage = nil
-            if var currentStatus = self.status {
+            if !configuration.isIntake, var currentStatus = self.status {
                 currentStatus.unreadChangelogs = response.unreadCount
                 currentStatus.unseenChangelogs = response.unseenCount
                 currentStatus.totalUnread = currentStatus.unreadChangelogs + currentStatus.unreadRequests
                 self.status = currentStatus
             }
             return response.changelogs
-        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized && !configuration.isIntake {
             self.needsDesktopAuth = true
             self.errorMessage = nil
             return self.changelogs
@@ -138,6 +162,11 @@ public final class GlinkStore {
         defer { isLoadingRequests = false }
 
         do {
+            if configuration.isIntake {
+                reportsFilter = filter
+                try await fetchReports(cursor: nil)
+                return requests
+            }
             let response = try await client.getRequests(status: filter)
             self.requests = response.requests
             self.needsDesktopAuth = false
@@ -148,7 +177,7 @@ public final class GlinkStore {
                 self.status = currentStatus
             }
             return response.requests
-        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized && !configuration.isIntake {
             self.needsDesktopAuth = true
             self.errorMessage = nil
             return self.requests
@@ -164,7 +193,12 @@ public final class GlinkStore {
         defer { isLoadingThread = false }
 
         do {
-            let thread = try await client.getRequest(id: id)
+            let thread: GlinkThread
+            if configuration.isIntake {
+                thread = try await client.getReport(id: id).thread
+            } else {
+                thread = try await client.getRequest(id: id)
+            }
             self.activeThread = thread
             self.errorMessage = nil
 
@@ -178,7 +212,7 @@ public final class GlinkStore {
                 // Opening a thread records seen state only; read/unread state stays explicit.
             }
             return thread
-        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized && !configuration.isIntake {
             self.needsDesktopAuth = true
             self.errorMessage = nil
             return nil
@@ -210,8 +244,24 @@ public final class GlinkStore {
         let unreadReason: String?
     }
 
-    /// Marks changelogs `seen` ONLY. Never clears `read` or the red unread bell badge!
+    /// Intake uses the checkpoint from before the news opened for this presentation.
+    public func isNew(_ item: GlinkChangelog) -> Bool {
+        guard configuration.isIntake else { return !item.read }
+        return newsSince.map { item.publishedAt > $0 } ?? false
+    }
+
+    /// Advance the Intake checkpoint or mark BFF items seen. Manual read state is separate.
     public func markChangelogsSeen(ids: [String]? = nil) async {
+        if let settings = configuration.intakeSettings {
+            guard let checkedAt else { return }
+            UserDefaults.standard.set(checkedAt, forKey: settings.scope + "/since")
+            for index in changelogs.indices { changelogs[index].seen = true }
+            status?.unseenChangelogs = 0
+            status?.unreadChangelogs = 0
+            status?.unreadRequests = 0
+            status?.totalUnread = 0
+            return
+        }
         let targetIDs: Set<String>
         if let ids {
             targetIDs = Set(ids)
@@ -578,7 +628,10 @@ public final class GlinkStore {
             return nil
         }
 
-        var sanitized = trimmed
+        var sanitized = trimmed.replacing(
+            #/(?i)X-Glink-(Reporter-Token|Intake-Key)[:= \t]+[^\r\n]+/#,
+            with: "[REDACTED]"
+        )
 
         // 1. Redact macOS/Linux home directory usernames: /Users/<name> and /home/<name>
         sanitized = sanitized.replacing(
@@ -596,7 +649,7 @@ public final class GlinkStore {
 
         // 3. Redact common secret token prefixes (glk_, sk-, ghp_, gho_)
         sanitized = sanitized.replacing(
-            #/(^|[^A-Za-z0-9_-])(?:glk_|sk-|ghp_|gho_)[A-Za-z0-9._-]{2,}[A-Za-z0-9_-]/#
+            #/(^|[^A-Za-z0-9_-])(?:gl_intake_|glc_|glk_|sk-|ghp_|gho_)[A-Za-z0-9._-]{2,}[A-Za-z0-9_-]/#
         ) { match in
             "\(match.output.1)[REDACTED_TOKEN]"
         }
@@ -671,11 +724,12 @@ public final class GlinkStore {
         guard let provider = configuration.diagnosticsProvider else {
             return nil
         }
+        let limit = configuration.isIntake ? 8_000 : Self.maxDiagnosticsBytes
         let detached = Task.detached(priority: .utility) { () -> String? in
             guard !Task.isCancelled else { return nil }
             guard let raw = await provider() else { return nil }
             guard !Task.isCancelled else { return nil }
-            return Self.sanitizeDiagnostics(raw)
+            return Self.sanitizeDiagnostics(raw, maxBytes: limit)
         }
         return await withTaskCancellationHandler {
             await detached.value
@@ -705,7 +759,8 @@ public final class GlinkStore {
         meta: [String: GlinkJSONValue]? = nil,
         emailProof: String? = nil,
         includeDiagnostics: Bool = false,
-        precollectedDiagnostics: String? = nil
+        precollectedDiagnostics: String? = nil,
+        reporterEmail: String? = nil
     ) async throws -> GlinkCreatedRequest {
         isSubmitting = true
         defer { isSubmitting = false }
@@ -725,16 +780,33 @@ public final class GlinkStore {
         let finalContent = Self.composeReportContent(content, diagnostics: resolvedDiagnostics)
 
         do {
-            let created = try await client.createRequest(
-                GlinkCreateRequestInput(
-                    title: title,
-                    content: finalContent,
-                    categoryId: categoryId,
-                    imageIds: imageIds.isEmpty ? nil : imageIds,
-                    meta: meta,
-                    emailProof: emailProof
+            let created: GlinkCreatedRequest
+            if let settings = configuration.intakeSettings {
+                let submission = try await client.submitReport(
+                    title: title, content: finalContent, reporterEmail: reporterEmail,
+                    categoryId: categoryId, attachmentIds: imageIds, meta: meta
                 )
-            )
+                submittedClaim = submission.link
+                let report = submission.report
+                created = GlinkCreatedRequest(
+                    id: report.id, title: report.title, content: report.content ?? finalContent,
+                    createdAt: report.createdAt, updatedAt: report.updatedAt ?? report.createdAt,
+                    isPublic: report.public ?? false, closed: report.closed, locked: report.locked,
+                    projectId: settings.project, requestCategoryId: categoryId, category: report.category,
+                    statusLabel: report.status, claimed: report.claimed ?? false
+                )
+            } else {
+                created = try await client.createRequest(
+                    GlinkCreateRequestInput(
+                        title: title,
+                        content: finalContent,
+                        categoryId: categoryId,
+                        imageIds: imageIds.isEmpty ? nil : imageIds,
+                        meta: meta,
+                        emailProof: emailProof
+                    )
+                )
+            }
             errorMessage = nil
 
             let listItem = GlinkRequestListItem(
@@ -760,7 +832,7 @@ public final class GlinkStore {
             requests.removeAll { $0.id == created.id }
             requests.insert(listItem, at: 0)
             return created
-        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized && !configuration.isIntake {
             needsDesktopAuth = true
             throw apiError
         } catch {
@@ -779,11 +851,16 @@ public final class GlinkStore {
         defer { isSubmitting = false }
 
         do {
-            let comment = try await client.addComment(
-                requestId: requestId,
-                text: text,
-                imageIds: imageIds.isEmpty ? nil : imageIds
-            )
+            let comment: GlinkComment
+            if configuration.isIntake {
+                comment = try await client.reply(to: requestId, text: text, attachmentIds: imageIds).comment
+            } else {
+                comment = try await client.addComment(
+                    requestId: requestId,
+                    text: text,
+                    imageIds: imageIds.isEmpty ? nil : imageIds
+                )
+            }
             errorMessage = nil
             let now = comment.createdAt
 
@@ -949,7 +1026,7 @@ public final class GlinkStore {
             self.activeThread = nil
             self.needsDesktopAuth = true
             self.errorMessage = nil
-        } catch let apiError as GlinkAPIError where apiError.isUnauthorized {
+        } catch let apiError as GlinkAPIError where apiError.isUnauthorized && !configuration.isIntake {
             self.hasDesktopSession = false
             self.status = nil
             self.changelogs = []
@@ -1148,5 +1225,57 @@ public final class GlinkStore {
         #elseif canImport(UIKit)
         await UIApplication.shared.open(safeURL)
         #endif
+    }
+}
+
+extension GlinkStore {
+    private func fetchReports(cursor: String?) async throws {
+        guard let settings = configuration.intakeSettings else { return }
+        let filter = reportsFilter
+        let page = try await client.getReports(cursor: cursor)
+        guard filter == reportsFilter else { return }
+        let since = UserDefaults.standard.string(forKey: settings.scope + "/since").flatMap(GlinkJSONCoding.parseISO8601)
+        let items = page.reports.filter { filter == .all || $0.closed == (filter == .closed) }
+        if cursor == nil { requests = [] }
+        requests += items.map { $0.listItem(since: since) }
+        nextReportsCursor = page.nextCursor
+        errorMessage = nil
+    }
+
+    public func loadMoreReports() async {
+        guard let cursor = nextReportsCursor, !isLoadingRequests else { return }
+        isLoadingRequests = true
+        defer { isLoadingRequests = false }
+        do { try await fetchReports(cursor: cursor) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    /// The server owns version ordering, prerelease rules and channel membership.
+    public func loadUpdateDigest() async {
+        digest = nil
+        guard let settings = configuration.intakeSettings, let current = configuration.appVersion else { return }
+        let key = settings.scope + "/version"
+        let previous = UserDefaults.standard.string(forKey: key)
+        guard let previous, previous != current else {
+            UserDefaults.standard.set(current, forKey: key)
+            return
+        }
+        do {
+            let result = try await client.getDigest(fromVersion: previous, toVersion: current)
+            try Task.checkCancellation()
+            errorMessage = nil
+            if result.shouldPresent {
+                digest = result
+            } else {
+                UserDefaults.standard.set(current, forKey: key)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func digestPresented() {
+        guard digest != nil, let settings = configuration.intakeSettings else { return }
+        UserDefaults.standard.set(configuration.appVersion, forKey: settings.scope + "/version")
     }
 }

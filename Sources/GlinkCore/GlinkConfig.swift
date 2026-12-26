@@ -2,13 +2,13 @@ import Foundation
 
 /// Configuration for `GlinkClient` and `GlinkStore`.
 public struct GlinkConfiguration: Sendable {
-    /// Host app BFF base URL (e.g., `https://releaseflow.net/api/glink/kitze/supermac`).
+    /// Intake v1 or host app BFF base URL (e.g., `https://releaseflow.net/api/glink/kitze/supermac`).
     public let baseURL: URL
 
     /// Async provider supplying host-specific non-cookie credentials (e.g., ReleaseFlow license headers or Sizzy token).
     public let authHeadersProvider: (@Sendable () async -> [String: String])?
 
-    /// Persistence layer for self-service desktop OTP session tokens (`glk_desk_...`).
+    /// Persistence layer for the Intake reporter identity or desktop OTP session tokens (`glk_desk_...`).
     public let tokenStore: any GlinkTokenStorage
 
     /// Optional custom URL scheme (e.g. `"supermac"`) for RFC 8252 system-browser OAuth return deep link.
@@ -58,6 +58,55 @@ public struct GlinkConfiguration: Sendable {
         self.diagnosticsProvider = diagnosticsProvider
         self.openExternalURL = openExternalURL
         self.urlSession = urlSession
+    }
+
+    struct Intake: Sendable {
+        let key: String
+        let project: String
+        let scope: String
+        let reporter: GlinkReporterIdentity
+    }
+
+    private(set) var intakeSettings: Intake?
+    public private(set) var appVersion: String?
+    public var isIntake: Bool { intakeSettings != nil }
+
+    /// The project is selected by the public Intake key. The owner and slug
+    /// namespace local state independently of key rotation.
+    public static func intake(
+        username: String,
+        slug: String,
+        intakeKey: String,
+        baseOrigin: URL = URL(string: "https://glink.so")!,
+        channel: String = "stable",
+        appSlug: String? = nil,
+        appVersion: String? = nil,
+        tokenStore: (any GlinkTokenStorage)? = nil,
+        diagnosticsProvider: (@Sendable () async -> String?)? = nil,
+        openExternalURL: (@Sendable (URL) async -> Void)? = nil,
+        urlSession: URLSession? = nil
+    ) throws -> GlinkConfiguration {
+        let owner = try GlinkValidator.validatePathSegment(username, label: "username")
+        let project = try GlinkValidator.validatePathSegment(slug, label: "slug")
+        let origin = try GlinkValidator.validateBaseURL(baseOrigin)
+        guard !intakeKey.isEmpty, intakeKey.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw GlinkAPIError(status: 400, message: "Invalid Intake key.")
+        }
+        let base = origin.appending(path: "api/intake/v1")
+        let service = "\(defaultKeychainService()).intake.\(base.absoluteString)/\(owner)/\(project)"
+        let storage = tokenStore ?? GlinkKeychainTokenStore(service: service, account: "reporter-token")
+        var config = try GlinkConfiguration(
+            baseURL: base, tokenStore: storage, channelSlug: channel, appSlug: appSlug,
+            diagnosticsProvider: diagnosticsProvider, openExternalURL: openExternalURL,
+            urlSession: urlSession
+        )
+        config.intakeSettings = Intake(
+            key: intakeKey, project: project,
+            scope: "\(service)/\(config.channelSlug ?? "stable")/\(config.appSlug ?? "")",
+            reporter: GlinkReporterIdentity(storage: storage)
+        )
+        config.appVersion = appVersion ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return config
     }
 
     /// Convenience factory for ReleaseFlow-backed native apps (Supermac, Sotto, Passlock, Invi, DMX, etc.).
