@@ -3,6 +3,8 @@ import Foundation
 // MARK: - Upload & URL Validation Constants
 
 public enum GlinkUploadConstraints {
+    public static let maxIntakeBytes = 5 * 1024 * 1024
+
     public static let allowedImageMIMETypes: Set<String> = [
         "image/png",
         "image/jpeg",
@@ -227,7 +229,7 @@ private final class GlinkNoRedirectDelegate: NSObject, URLSessionTaskDelegate, S
 
 // MARK: - GlinkClient
 
-/// Concurrency-safe actor implementing the Glink Host BFF (Section 2) and Desktop Protocol (Section 3).
+/// Concurrency-safe actor implementing Intake v1, the Glink Host BFF (Section 2) and Desktop Protocol (Section 3).
 public actor GlinkClient {
     public let configuration: GlinkConfiguration
 
@@ -278,7 +280,7 @@ public actor GlinkClient {
 
     /// Returns whether a persisted desktop OTP session token is currently stored.
     public func hasDesktopToken() async -> Bool {
-        guard let token = try? await configuration.tokenStore.loadToken() else {
+        guard !configuration.isIntake, let token = try? await configuration.tokenStore.loadToken() else {
             return false
         }
         return !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -287,7 +289,8 @@ public actor GlinkClient {
     // MARK: - Status & Changelogs
 
     public func getStatus() async throws -> GlinkStatus {
-        try await requestJSON(path: "/status", method: "GET")
+        if configuration.isIntake { return try await getIntakeStatus().status }
+        return try await requestJSON(path: "/status", method: "GET", queryItems: scopeQuery())
     }
 
     public func getChangelogs(
@@ -319,6 +322,7 @@ public actor GlinkClient {
             queryItems.append(URLQueryItem(name: "app", value: resolvedApp))
         }
 
+        if configuration.isIntake { return try await intakeChangelogs(query: queryItems) }
         return try await requestJSON(path: "/changelogs", method: "GET", queryItems: queryItems)
     }
 
@@ -414,6 +418,17 @@ public actor GlinkClient {
         let normalizedMIME = try GlinkUploadConstraints.validate(mimeType: mimeType, byteCount: data.count)
         let trimmedName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveName = trimmedName.isEmpty ? "upload-\(Int(Date().timeIntervalSince1970))" : trimmedName
+
+        if configuration.isIntake {
+            guard normalizedMIME != "video/quicktime" else {
+                throw GlinkAPIError(status: 415, message: "Choose an MP4 or WebM video.")
+            }
+            let file = try await uploadIntakeAttachment(data)
+            return GlinkUploadedAttachment(
+                imageId: file.id, publicUrl: file.url, fileName: effectiveName,
+                mimeType: file.mimeType, fileSize: data.count
+            )
+        }
 
         let initResp = try await createUpload(
             fileName: effectiveName,
@@ -513,6 +528,9 @@ public actor GlinkClient {
     }
 
     public func signOutDesktop() async throws -> GlinkOkResponse {
+        guard !configuration.isIntake else {
+            throw GlinkAPIError(status: 400, message: "Intake has no desktop session.")
+        }
         let storedToken = (try? await configuration.tokenStore.loadToken())?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var extraHeaders: [String: String] = [:]
@@ -689,6 +707,9 @@ public actor GlinkClient {
         extraHeaders: [String: String],
         includeAuth: Bool
     ) async throws -> Response {
+        guard !configuration.isIntake else {
+            throw GlinkAPIError(status: 400, message: "This operation requires a host BFF.")
+        }
         _ = try GlinkValidator.validateBaseURL(configuration.baseURL)
 
         let url = try buildURL(path: path, queryItems: queryItems)
@@ -731,6 +752,24 @@ public actor GlinkClient {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
+        let (data, httpResponse) = try await perform(request)
+        if (httpResponse.statusCode == 204 || data.isEmpty),
+           let empty = GlinkOkResponse(ok: true) as? Response {
+            return empty
+        }
+
+        do {
+            return try decoder.decode(Response.self, from: data)
+        } catch {
+            throw GlinkAPIError(
+                status: httpResponse.statusCode,
+                code: "DECODE_ERROR",
+                message: "Failed to decode Glink response: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    func perform(_ request: URLRequest) async throws -> (data: Data, response: HTTPURLResponse) {
         let (data, response) = try await bffSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GlinkAPIError(status: 0, code: "INVALID_RESPONSE", message: "Invalid server response.")
@@ -748,23 +787,10 @@ public actor GlinkClient {
             throw parseError(status: httpResponse.statusCode, data: data, response: httpResponse)
         }
 
-        if (httpResponse.statusCode == 204 || data.isEmpty),
-           let empty = GlinkOkResponse(ok: true) as? Response {
-            return empty
-        }
-
-        do {
-            return try decoder.decode(Response.self, from: data)
-        } catch {
-            throw GlinkAPIError(
-                status: httpResponse.statusCode,
-                code: "DECODE_ERROR",
-                message: "Failed to decode Glink response: \(error.localizedDescription)"
-            )
-        }
+        return (data, httpResponse)
     }
 
-    private func buildURL(path: String, queryItems: [URLQueryItem]) throws -> URL {
+    func buildURL(path: String, queryItems: [URLQueryItem]) throws -> URL {
         guard var components = URLComponents(url: configuration.baseURL, resolvingAgainstBaseURL: false) else {
             throw GlinkAPIError(status: 400, code: "INVALID_URL", message: "Failed to build request URL.")
         }

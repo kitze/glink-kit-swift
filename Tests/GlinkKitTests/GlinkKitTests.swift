@@ -105,7 +105,7 @@ final class GlinkKitTests: XCTestCase {
                   "changelogs": [
                     {
                       "id": "chg_1",
-                      "title": "v2.4 — Instant Sync",
+                      "title": "v2.4 - Instant Sync",
                       "slug": "v2-4",
                       "version": "2.4.0",
                       "publishedAt": "2026-12-07T18:00:00.123456789Z",

@@ -92,6 +92,10 @@ public actor GlinkKeychainTokenStore: GlinkTokenStorage {
     }
 
     public func saveToken(_ token: String) async throws {
+        try await write(token, replace: true)
+    }
+
+    fileprivate func write(_ token: String, replace: Bool) async throws {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             try await deleteToken()
@@ -124,7 +128,7 @@ public actor GlinkKeychainTokenStore: GlinkTokenStorage {
                 return
             }
 
-            if addStatus == errSecDuplicateItem {
+            if replace && addStatus == errSecDuplicateItem {
                 let updateQuery = Self.makeBaseQuery(
                     service: service,
                     account: account,
@@ -236,5 +240,44 @@ public actor GlinkMemoryTokenStore: GlinkTokenStorage {
 
     public func deleteToken() async throws {
         self.token = nil
+    }
+}
+
+/// Coalesce concurrent first requests. Never replace a locked or existing identity.
+actor GlinkReporterIdentity {
+    private let storage: any GlinkTokenStorage
+    private var pending: Task<String, Error>?
+
+    init(storage: any GlinkTokenStorage) {
+        self.storage = storage
+    }
+
+    func token() async throws -> String {
+        if let pending { return try await pending.value }
+        let task = Task { [storage] in
+            if let stored = try await storage.loadToken() { return stored }
+            var bytes = [UInt8](repeating: 0, count: 32)
+            let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            guard status == errSecSuccess else { throw GlinkKeychainError(status: status) }
+            let value = bytes.map { String(format: "%02x", $0) }.joined()
+            if let keychain = storage as? GlinkKeychainTokenStore {
+                do {
+                    try await keychain.write(value, replace: false)
+                } catch let error as GlinkKeychainError where error.status == errSecDuplicateItem {
+                    guard let existing = try await keychain.loadToken() else { throw error }
+                    return existing
+                }
+            } else {
+                try await storage.saveToken(value)
+            }
+            return value
+        }
+        pending = task
+        do {
+            return try await task.value
+        } catch {
+            pending = nil
+            throw error
+        }
     }
 }

@@ -1,8 +1,7 @@
 import GlinkCore
 import SwiftUI
 
-/// Toolbar / header Bell button displaying the red unread badge (`totalUnread`, capped at `99+`,
-/// hidden when `0` or `!status.enabled`) and opening `GlinkNotificationsPopover`.
+/// Native bell with an accent dot and an accessible unread count.
 public struct GlinkBellButton: View {
     @Bindable private var store: GlinkStore
     private let autoLoadStatus: Bool
@@ -21,12 +20,6 @@ public struct GlinkBellButton: View {
         return true
     }
 
-    private var badgeText: String? {
-        let count = store.totalUnread
-        guard count > 0, store.status?.enabled == true else { return nil }
-        return count > 99 ? "99+" : String(count)
-    }
-
     public var body: some View {
         Group {
             if isEnabled {
@@ -38,20 +31,17 @@ public struct GlinkBellButton: View {
                             .font(.system(size: 14, weight: .medium))
                             .frame(width: 24, height: 24)
 
-                        if let badgeText {
-                            Text(badgeText)
-                                .font(.system(size: 9, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 15, minHeight: 15)
-                                .background(Color.red, in: Capsule())
-                                .offset(x: 6, y: -4)
+                        if store.totalUnread > 0 {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(.primary)
                 .accessibilityLabel(accessibilityLabel)
                 .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
                     GlinkNotificationsPopover(store: store)

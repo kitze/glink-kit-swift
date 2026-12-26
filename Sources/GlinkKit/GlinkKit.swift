@@ -117,7 +117,7 @@ enum GlinkUIHelpers {
         if lower.contains("done") || lower.contains("shipped") || lower.contains("complete") {
             return .green
         }
-        return .blue
+        return .secondary
     }
 
     static func unreadReasonLabel(_ reason: String?) -> String? {

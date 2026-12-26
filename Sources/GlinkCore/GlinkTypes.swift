@@ -308,6 +308,7 @@ public struct GlinkChangelog: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let title: String
     public let slug: String
+    public let channel: String?
     public let version: String?
     public let publishedAt: Date
     public let url: String
@@ -322,6 +323,7 @@ public struct GlinkChangelog: Codable, Sendable, Identifiable, Equatable {
         id: String,
         title: String,
         slug: String,
+        channel: String? = nil,
         version: String? = nil,
         publishedAt: Date,
         url: String,
@@ -335,6 +337,7 @@ public struct GlinkChangelog: Codable, Sendable, Identifiable, Equatable {
         self.id = id
         self.title = title
         self.slug = slug
+        self.channel = channel
         self.version = version
         self.publishedAt = publishedAt
         self.url = url
@@ -351,6 +354,7 @@ public struct GlinkChangelog: Codable, Sendable, Identifiable, Equatable {
         self.id = try container.decode(String.self, forKey: .id)
         self.title = try container.decode(String.self, forKey: .title)
         self.slug = try container.decode(String.self, forKey: .slug)
+        self.channel = try container.decodeIfPresent(String.self, forKey: .channel)
         self.version = try container.decodeIfPresent(String.self, forKey: .version)
         self.publishedAt = try container.decode(Date.self, forKey: .publishedAt)
         self.url = try container.decode(String.self, forKey: .url)
@@ -545,7 +549,12 @@ public struct GlinkAttachment: Codable, Sendable, Identifiable, Equatable {
     public let url: String
     public let mimeType: String
 
-    public init(id: String, url: String, mimeType: String) {
+    public let requiresAuth: Bool?
+    public let fileSize: Int?
+
+    public init(id: String, url: String, mimeType: String, requiresAuth: Bool? = nil, fileSize: Int? = nil) {
+        self.requiresAuth = requiresAuth
+        self.fileSize = fileSize
         self.id = id
         self.url = url
         self.mimeType = mimeType
@@ -590,19 +599,22 @@ public struct GlinkComment: Codable, Sendable, Identifiable, Equatable {
     public let createdAt: Date
     public let author: GlinkCommentAuthor
     public let images: [GlinkAttachment]
+    public let mine: Bool?
 
     public init(
         id: String,
         text: String,
         createdAt: Date,
         author: GlinkCommentAuthor,
-        images: [GlinkAttachment] = []
+        images: [GlinkAttachment] = [],
+        mine: Bool? = nil
     ) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.author = author
         self.images = images
+        self.mine = mine
     }
 
     public init(from decoder: Decoder) throws {
@@ -611,6 +623,7 @@ public struct GlinkComment: Codable, Sendable, Identifiable, Equatable {
         self.text = try container.decode(String.self, forKey: .text)
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.author = try container.decode(GlinkCommentAuthor.self, forKey: .author)
+        self.mine = try container.decodeIfPresent(Bool.self, forKey: .mine)
         self.images = try container.decodeIfPresent([GlinkAttachment].self, forKey: .images) ?? []
     }
 }
@@ -621,6 +634,7 @@ public struct GlinkThread: Codable, Sendable, Identifiable, Equatable {
     public let content: String
     public let createdAt: Date
     public var updatedAt: Date
+    public var locked: Bool?
     public var closed: Bool
     public let isPublic: Bool
     public var statusLabel: String
@@ -643,6 +657,7 @@ public struct GlinkThread: Codable, Sendable, Identifiable, Equatable {
         case content
         case createdAt
         case updatedAt
+        case locked
         case closed
         case isPublic = "public"
         case statusLabel
@@ -711,6 +726,7 @@ public struct GlinkThread: Codable, Sendable, Identifiable, Equatable {
         self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.locked = try container.decodeIfPresent(Bool.self, forKey: .locked)
         self.closed = try container.decodeIfPresent(Bool.self, forKey: .closed) ?? false
         self.isPublic = try container.decodeIfPresent(Bool.self, forKey: .isPublic) ?? false
         self.statusLabel = try container.decodeIfPresent(String.self, forKey: .statusLabel) ?? "Open"

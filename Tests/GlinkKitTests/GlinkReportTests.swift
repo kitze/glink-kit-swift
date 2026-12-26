@@ -95,3 +95,33 @@ struct GlinkReportTests {
         }
     }
 }
+
+extension GlinkReportTests {
+    @Test func intakeCompressesLargeScreenshots() async throws {
+        let width = 1536
+        let height = 1536
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        // Deterministic noise makes the PNG too large for Intake, but small enough for BFF.
+        let pixels = try #require(context.data).assumingMemoryBound(to: UInt32.self)
+        var state: UInt32 = 123
+        for index in 0..<(width * height) {
+            state ^= state << 13
+            state ^= state >> 17
+            state ^= state << 5
+            pixels[index] = state
+        }
+        let buffer = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(buffer, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try #require(context.makeImage()), nil)
+        try #require(CGImageDestinationFinalize(destination))
+        let bff = try await GlinkReportImage.prepare(buffer as Data)
+        #expect(bff.mimeType == "image/png")
+        #expect(bff.data.count > GlinkUploadConstraints.maxIntakeBytes)
+        let intake = try await GlinkReportImage.prepare(buffer as Data, maxBytes: GlinkUploadConstraints.maxIntakeBytes)
+        #expect(intake.mimeType == "image/jpeg")
+        #expect(intake.data.count <= GlinkUploadConstraints.maxIntakeBytes)
+    }
+}
