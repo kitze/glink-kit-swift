@@ -70,11 +70,17 @@ public struct GlinkDigestView: View {
 
     public init(digest: GlinkDigest) { self.digest = digest }
 
+    nonisolated static func heading(title: String, fromVersion: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let version = fromVersion.hasPrefix("v") ? fromVersion : "v" + fromVersion
+        return "What's new since \(version)"
+    }
+
     public var body: some View {
         if digest.shouldPresent {
             VStack(alignment: .leading, spacing: 16) {
-                let version = digest.fromVersion
-                Text("What's new since \(version.hasPrefix("v") ? version : "v" + version)")
+                Text(Self.heading(title: digest.title, fromVersion: digest.fromVersion))
                     .font(.title3.bold())
                 group("Features", digest.groups.features)
                 group("Improvements", digest.groups.improvements)

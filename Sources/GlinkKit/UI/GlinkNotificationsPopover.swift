@@ -2,6 +2,18 @@ import GlinkCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum GlinkChangeTag {
+    static func formatted(_ tag: String) -> String {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "bugfix", "bug_fix", "bug-fix", "bug fix":
+            return "Bug Fix"
+        default:
+            return trimmed
+        }
+    }
+}
+
 /// Main notifications popover containing `What's New` (changelogs), `Requests` (+ `GlinkThreadView`),
 /// inline desktop OTP auth, `+ Report` trigger, and account / claim footer.
 public struct GlinkNotificationsPopover: View {
@@ -262,8 +274,9 @@ public struct GlinkNotificationsPopover: View {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(item.changes) { change in
                                 HStack(alignment: .top, spacing: 6) {
-                                    if !change.tag.isEmpty {
-                                        GlinkPill(text: change.tag, tint: .secondary)
+                                    let tag = GlinkChangeTag.formatted(change.tag)
+                                    if !tag.isEmpty {
+                                        GlinkPill(text: tag, tint: .secondary)
                                     }
                                     Text(change.title)
                                         .font(.caption)
