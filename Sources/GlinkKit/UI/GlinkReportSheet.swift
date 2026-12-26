@@ -9,7 +9,7 @@ import PhotosUI
 import UIKit
 #endif
 
-/// Report form with attachments, desktop sign-in and reporting email verification.
+/// Native report form. Desktop sign-in and email verification apply only to host BFFs.
 public struct GlinkReportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable private var store: GlinkStore
@@ -22,7 +22,10 @@ public struct GlinkReportSheet: View {
     @State private var selectedCategoryId: String = ""
     @State private var title: String = ""
     @State private var details: String = ""
-    @State private var attachments: [GlinkUploadedAttachment] = []
+    @State private var draft = GlinkDraftFiles()
+    @State private var reporterEmail = ""
+    @State private var submitted: (id: String, link: GlinkClaimLink)?
+    @State private var intakeCategories: [GlinkCategory] = []
     @State private var includeDiagnostics: Bool
     @State private var isDiagnosticsPreviewExpanded: Bool = false
     @State private var isLoadingDiagnosticsPreview: Bool = false
@@ -55,7 +58,7 @@ public struct GlinkReportSheet: View {
     }
 
     private var categories: [GlinkCategory] {
-        store.status?.categories ?? []
+        store.configuration.isIntake ? intakeCategories : store.status?.categories ?? []
     }
 
     private var emailProof: String? {
@@ -67,7 +70,7 @@ public struct GlinkReportSheet: View {
 
     private var canSubmit: Bool {
         Self.canSubmit(
-            emailVerified: store.status?.emailVerified,
+            emailVerified: store.configuration.isIntake || store.status?.emailVerified == true,
             needsDesktopAuth: store.needsDesktopAuth,
             busy: store.isSubmitting || isUploading,
             title: title,
@@ -84,6 +87,27 @@ public struct GlinkReportSheet: View {
     }
 
     public var body: some View {
+        Group {
+            if let submitted {
+                VStack(spacing: 14) {
+                    Image(systemName: "checkmark.circle").font(.largeTitle)
+                    Text("Report sent").font(.headline)
+                    GlinkClaimButton(store: store, reportID: submitted.id, link: submitted.link)
+                    Text("The link works once for 1 hour.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+                .padding(28)
+                .frame(minWidth: 300)
+            } else {
+                form
+            }
+        }
+        .background(.regularMaterial)
+        .tint(.primary)
+    }
+
+    private var form: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("New Report")
@@ -93,6 +117,7 @@ public struct GlinkReportSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderless)
+                .disabled(isUploading || store.isSubmitting)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -106,10 +131,10 @@ public struct GlinkReportSheet: View {
                             syncDefaultCategory()
                         }
                     } else {
-                        if store.status?.emailVerified == false {
+                        if !store.configuration.isIntake && store.status?.emailVerified == false {
                             GlinkEmailVerificationCard(store: store, verification: $verification)
                                 .id(store.status?.reportingEmail)
-                        } else if store.status == nil && !store.isLoadingStatus {
+                        } else if !store.configuration.isIntake && store.status == nil && !store.isLoadingStatus {
                             Button("Retry loading report settings") {
                                 Task { await store.refreshStatus() }
                             }
@@ -143,6 +168,20 @@ public struct GlinkReportSheet: View {
                                 .disabled(store.isSubmitting)
                         }
 
+                        if store.configuration.isIntake {
+                            TextField("Email for replies (optional)", text: $reporterEmail)
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .keyboardType(.emailAddress)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                            if !reporterEmail.isEmpty {
+                                Text("Check the address. Anyone with inbox access can claim this report.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+
                         attachmentsSection
 
                         if store.hasDiagnosticsProvider {
@@ -157,6 +196,7 @@ public struct GlinkReportSheet: View {
                     }
                 }
                 .padding(16)
+                .disabled(isUploading || store.isSubmitting)
             }
 
             Divider()
@@ -175,11 +215,12 @@ public struct GlinkReportSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(isUploading || store.isSubmitting)
 
                 Button {
                     Task { await submit() }
                 } label: {
-                    if store.isSubmitting {
+                    if store.isSubmitting || isUploading {
                         ProgressView()
                             .controlSize(.small)
                     } else {
@@ -198,6 +239,7 @@ public struct GlinkReportSheet: View {
         #else
         .frame(minWidth: 320, minHeight: 420)
         #endif
+        .interactiveDismissDisabled(store.isSubmitting || isUploading)
         .fileImporter(
             isPresented: $isFileImporterPresented,
             allowedContentTypes: GlinkUIHelpers.allowedUploadContentTypes,
@@ -211,7 +253,9 @@ public struct GlinkReportSheet: View {
             }
         }
         .task {
-            if store.status == nil && !store.needsDesktopAuth {
+            if store.configuration.isIntake {
+                intakeCategories = (try? await store.client.getCategories()) ?? []
+            } else if store.status == nil && !store.needsDesktopAuth {
                 _ = await store.refreshStatus()
             }
             syncDefaultCategory()
@@ -291,7 +335,7 @@ public struct GlinkReportSheet: View {
 
                 Spacer()
 
-                Text("Drop images or videos")
+                Text(store.configuration.isIntake ? "5 files, 5 MiB each" : "Drop images or videos")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -329,10 +373,10 @@ public struct GlinkReportSheet: View {
             .disabled(isUploading || store.isSubmitting)
             #endif
 
-            if !attachments.isEmpty {
+            if !draft.files.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(attachments) { attachment in
+                        ForEach(draft.files) { attachment in
                             HStack(spacing: 4) {
                                 Image(systemName: GlinkUploadConstraints.isVideoMIME(attachment.mimeType) ? "film" : "photo")
                                     .font(.caption2)
@@ -340,7 +384,7 @@ public struct GlinkReportSheet: View {
                                     .font(.caption)
                                     .lineLimit(1)
                                 Button {
-                                    attachments.removeAll { $0.id == attachment.id }
+                                    draft.files.removeAll { $0.id == attachment.id }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption)
@@ -570,13 +614,12 @@ public struct GlinkReportSheet: View {
         for url in urls {
             do {
                 let file = try GlinkUIHelpers.readSecurityScopedFile(url)
-                let uploaded = try await store.uploadAttachment(
-                    data: file.data,
+                try await draft.add(
+                    store: store, data: file.data,
                     fileName: file.fileName,
                     mimeType: file.mimeType,
                     emailProof: emailProof
                 )
-                attachments.append(uploaded)
             } catch {
                 localError = error.localizedDescription
             }
@@ -589,13 +632,12 @@ public struct GlinkReportSheet: View {
         defer { pendingUploads -= 1 }
 
         do {
-            let uploaded = try await store.uploadAttachment(
-                data: data,
+            try await draft.add(
+                store: store, data: data,
                 fileName: fileName,
                 mimeType: mimeType,
                 emailProof: emailProof
             )
-            attachments.append(uploaded)
         } catch {
             localError = error.localizedDescription
         }
@@ -605,6 +647,8 @@ public struct GlinkReportSheet: View {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDetails = details.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSubmit else { return }
+        pendingUploads += 1
+        defer { pendingUploads -= 1 }
 
         diagnosticsPreviewTask?.cancel()
         diagnosticsPreviewTask = nil
@@ -622,20 +666,22 @@ public struct GlinkReportSheet: View {
                 title: trimmedTitle,
                 content: trimmedDetails,
                 categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
-                imageIds: attachments.map(\.imageId),
+                imageIds: try await draft.send(store: store),
                 meta: metadataProvider?(),
                 emailProof: emailProof,
                 includeDiagnostics: includeDiagnostics,
-                precollectedDiagnostics: precollectedSnapshot
+                precollectedDiagnostics: precollectedSnapshot,
+                reporterEmail: reporterEmail
             )
             title = ""
             details = ""
-            attachments = []
+            draft.files = []
             diagnosticsPreviewText = nil
             didAttemptDiagnosticsPreview = false
             isDiagnosticsPreviewExpanded = false
+            if let link = store.submittedClaim { submitted = (created.id, link) }
             onSubmitted?(created)
-            dismiss()
+            if !store.configuration.isIntake { dismiss() }
         } catch {
             localError = error.localizedDescription
         }

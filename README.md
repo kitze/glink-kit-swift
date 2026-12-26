@@ -113,7 +113,7 @@
     <td width="33%" valign="top">
       <a href="https://openprose.ai?ref=kitze%2Fglink-kit-swift&amp;utm_medium=sponsor&amp;utm_source=kitze.io"><img src="https://media.gifs.so/sponsors/kitze-io/openprose.png" width="40" alt="OpenProse logo"></a><br>
       <strong><a href="https://openprose.ai?ref=kitze%2Fglink-kit-swift&amp;utm_medium=sponsor&amp;utm_source=kitze.io">OpenProse</a></strong><br>
-      Reliable, event-driven multiagent workflows — in Markdown.
+      Reliable, event-driven multiagent workflows - in Markdown.
     </td>
     <td width="33%" valign="top">
       <a href="https://opentweet.io?ref=kitze%2Fglink-kit-swift&amp;utm_medium=sponsor&amp;utm_source=kitze.io"><img src="https://media.gifs.so/sponsors/kitze-io/opentweet.png" width="40" alt="OpenTweet logo"></a><br>
@@ -168,20 +168,98 @@
 <br>
 <!-- readme-sync:header:end -->
 
-# GlinkKit
+# GlinkKit 0.3.0
 
-Native Swift 6 / SwiftUI package for integrating Glink changelogs, bug/feature reporting, request threads, self-service desktop OTP auth, RFC 8252 system-browser Glink OAuth, and 2-way claim handshakes into macOS 14+ and iOS 17+ apps.
+Native Swift 6 reporting and What's New for macOS 14+ and iOS 17+. Zero third-party dependencies.
 
-Zero third-party dependencies (`Foundation`, `Security`, `SwiftUI`, `UniformTypeIdentifiers` only).
+## Intake v1
+
+Use the project's public Intake key. Keep private Glink API keys out of the app.
+Create one store for the app and pass it to the bell, popover and report sheet.
+
+```swift
+import GlinkKit
+import SwiftUI
+
+@MainActor
+func makeGlinkStore(intakeKey: String, runningVersion: String) throws -> GlinkStore {
+    let config = try GlinkConfiguration.intake(
+        username: "kitze",
+        slug: "supermac",
+        intakeKey: intakeKey,
+        channel: "stable",
+        appSlug: "supermac-mac",
+        appVersion: runningVersion
+    )
+    return GlinkStore(configuration: config)
+}
+
+struct Notifications: View {
+    let store: GlinkStore
+
+    var body: some View {
+        GlinkBellButton(store: store)
+    }
+}
+```
+
+The default origin is `https://glink.so`. The client appends `/api/intake/v1`.
+The key selects the project. Keep the username and slug stable when rotating keys.
+By default, the install's 32 random bytes come from Security and stay in the app's
+Keychain under a project-specific account separate from desktop authentication.
+Losing the reporter token loses access to this install's private reports.
+
+### Reporting
+
+- Submit immediately without signing in or verifying email. Email is optional.
+  Check the address because anyone with inbox access can claim that report.
+- Reports are private by default. Each file and report gets a fresh CryptoKit
+  SHA-256 proof in a background task. The sheet waits until Send to upload.
+- Attach up to five files per report or reply, 5 MiB each. Use PNG, JPEG, GIF,
+  WebP, AVIF, MP4 or WebM. Private downloads use both Intake headers on the
+  configured origin. No credentials go to attachment URLs supplied by a response.
+- Open the single-use claim link in the browser within one hour. My Reports
+  supports replies and a fresh link for an unclaimed report. Treat claim URLs
+  and reporter tokens as secrets. Never log them.
+
+For custom UI use `store.client` with `uploadIntakeAttachment(_:)`,
+`submitReport`, `getReports(cursor:limit:)`, `getReport(id:)`, `reply`,
+`attachmentData(id:)` and `claimLink(for:)`. The submission includes the
+report, claim URL and expiry. Use the returned cursor to fetch older reports.
+
+### What's New
+
+Pass the running build's channel. Status, history and the digest all send
+`channel` and the optional `app` slug. Intake applies the project's channel
+rules, including prerelease tags and custom slugs. Stable excludes previews,
+beta includes stable, and alpha includes both. Unknown channels return no releases.
+
+The bell saves the first server checkpoint. Later polls preserve it until the
+person opens What's New. Intake counts releases and owner replies together.
+The checkpoint and version are scoped by origin, project, app and channel.
+
+The popover shows a combined digest on upgrade and keeps full history available.
+The current version defaults to `CFBundleShortVersionString`. First install,
+same version, downgrade and empty jumps show no digest. Custom screens can use
+the same server-side version comparison and grouped view.
+
+```swift
+let digest = try await store.client.getDigest(fromVersion: previousVersion, toVersion: runningVersion)
+if digest.shouldPresent {
+    GlinkDigestView(digest: digest)
+}
+```
+
+The digest includes changes after the previous version through the running version.
+Pass nil for the previous version on first install. Omitting the upper bound fetches
+everything newer. Only advance a custom version checkpoint after a successful load
+and presentation or an empty result.
 
 ## Products
 
-- **`GlinkCore`** — Headless `Foundation` + `Security` client (`GlinkClient`), models, Keychain token storage (`GlinkKeychainTokenStore`), configuration helpers (`GlinkConfiguration`), and `@Observable` state store (`GlinkStore`).
-- **`GlinkKit`** — Re-exports `GlinkCore` and provides native SwiftUI views:
-  - `GlinkBellButton`
-  - `GlinkNotificationsPopover` & `GlinkThreadView`
-  - `GlinkReportSheet`
-  - `GlinkClaimSheet`
+- **GlinkCore** provides the client, models, Keychain storage and observable store.
+- **GlinkKit** re-exports GlinkCore and adds native SwiftUI views for notifications,
+  release digests, reports, threads and account claims.
 
 ## Quick Start (ReleaseFlow Desktop Apps)
 
@@ -220,14 +298,14 @@ struct ToolbarView: View {
 }
 ```
 
-## Security & Protocol Guarantees
+## ReleaseFlow security and protocol guarantees
 
 - **Zero API keys in client binaries**: communicates exclusively with your host BFF (`/api/glink/*`).
 - **Ephemeral, cookie-free `URLSession`** with automatic 3xx redirect refusal (`REDIRECT_REJECTED`) so auth/license headers never leak across hosts.
 - **Direct presigned R2/S3 uploads**: validates MIME type + 10 MiB image / 100 MiB video limits, validates `uploadUrl` scheme/host, and `PUT`s raw bytes with zero auth headers or cookies.
 - **Path & URL validation**: validates `requestID` against `^[A-Za-z0-9_-]{1,128}$` before path construction and validates `uploadUrl`, `authorizeUrl`, `claimUrl`, and `embedUrl` against `https://` (or loopback `http://localhost` / `127.0.0.1`).
 - **RFC 8252 Desktop OAuth**: sends `X-Glink-Poll-Token` in a request header (never in the URL query string).
-- **Seen vs. Manual Read**: opening `What's New` or a thread marks items `seen` only; red unread badges clear only on explicit `Mark read` / `Mark all read` or replying to a thread.
+- **Seen vs. Manual Read**: opening `What's New` or a thread marks items `seen` only; unread indicators clear only on explicit `Mark read` / `Mark all read` or replying to a thread.
 - **Keychain persistence**: desktop OTP device session tokens default to a per-app Keychain service (`"\(Bundle.main.bundleIdentifier ?? "so.glink.kit").glink"`). Pass `useDataProtectionKeychain: true` on signed macOS apps with a Keychain Access Groups entitlement to store with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (always enabled on iOS).
 - **Device label**: `deviceName` defaults to `Host.current().localizedName` on macOS (or `ProcessInfo.processInfo.hostName` on iOS) and is sent to your host BFF during desktop OTP sign-in; pass a custom `deviceName` to override.
 
@@ -236,8 +314,8 @@ struct ToolbarView: View {
 Requires macOS 14+ with Swift 6.0+:
 
 ```bash
-swift build
-swift test
+swift build && swift test
+xcodebuild -scheme GlinkKit -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
 

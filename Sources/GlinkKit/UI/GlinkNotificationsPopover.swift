@@ -17,6 +17,8 @@ public struct GlinkNotificationsPopover: View {
     @State private var requestFilter: GlinkRequestStatusFilter = .all
     @State private var isReportSheetPresented: Bool = false
     @State private var isClaimSheetPresented: Bool = false
+    @State private var displayedDigest: GlinkDigest?
+    @State private var checkingVersion = false
     @State private var didMarkChangelogsSeen: Bool = false
 
     public init(store: GlinkStore, initialTab: Tab = .whatsNew) {
@@ -48,16 +50,21 @@ public struct GlinkNotificationsPopover: View {
                 contentBody
             }
 
-            Divider()
-            footerBar
+            if !store.configuration.isIntake {
+                Divider()
+                footerBar
+            }
         }
         #if os(macOS)
         .frame(width: 420, height: 520)
         #else
         .frame(minWidth: 320, idealWidth: 380, minHeight: 440, idealHeight: 540)
         #endif
+        .background(.regularMaterial)
+        .tint(.primary)
         .sheet(isPresented: $isReportSheetPresented) {
             GlinkReportSheet(store: store, onSubmitted: { _ in
+                store.closeActiveThread()
                 selectedTab = .requests
             })
         }
@@ -65,7 +72,7 @@ public struct GlinkNotificationsPopover: View {
             GlinkClaimSheet(store: store)
         }
         .task {
-            if store.status == nil {
+            if store.status == nil || store.configuration.isIntake {
                 _ = await store.refreshStatus()
             }
             if !store.needsDesktopAuth {
@@ -108,6 +115,9 @@ public struct GlinkNotificationsPopover: View {
         case .whatsNew:
             return store.unreadChangelogs > 0 ? "What's New (\(store.unreadChangelogs))" : "What's New"
         case .requests:
+            if store.configuration.isIntake {
+                return store.unreadRequests > 0 ? "My Reports (\(store.unreadRequests))" : "My Reports"
+            }
             return store.unreadRequests > 0 ? "Requests (\(store.unreadRequests))" : "Requests"
         }
     }
@@ -149,7 +159,7 @@ public struct GlinkNotificationsPopover: View {
 
     private var changelogsList: some View {
         VStack(spacing: 0) {
-            if store.unreadChangelogs > 0 {
+            if !store.configuration.isIntake && store.unreadChangelogs > 0 {
                 HStack {
                     Text("\(store.unreadChangelogs) unread")
                         .font(.caption)
@@ -166,7 +176,25 @@ public struct GlinkNotificationsPopover: View {
                 Divider()
             }
 
-            if store.isLoadingChangelogs && store.changelogs.isEmpty {
+            if checkingVersion {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let digest = displayedDigest {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        GlinkDigestView(digest: digest)
+                        Button("All releases") {
+                            displayedDigest = nil
+                            Task { await store.loadChangelogs() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(16)
+                }
+                .task {
+                    store.digestPresented()
+                    await store.markChangelogsSeen()
+                }
+            } else if store.isLoadingChangelogs && store.changelogs.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if store.changelogs.isEmpty {
@@ -192,14 +220,14 @@ public struct GlinkNotificationsPopover: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Circle()
-                    .fill(item.read ? Color.clear : Color.red)
+                    .fill(store.isNew(item) ? Color.accentColor : Color.clear)
                     .frame(width: 7, height: 7)
                     .padding(.top, 5)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         if let version = item.version, !version.isEmpty {
-                            GlinkPill(text: version.hasPrefix("v") ? version : "v\(version)", tint: .accentColor)
+                            GlinkPill(text: version.hasPrefix("v") ? version : "v\(version)", tint: .secondary)
                         }
                         Text(item.publishedAt, style: .date)
                             .font(.caption2)
@@ -270,26 +298,28 @@ public struct GlinkNotificationsPopover: View {
                         .padding(.top, 2)
                     }
 
-                    HStack {
-                        Spacer()
-                        Button(item.read ? "Mark unread" : "Mark read") {
-                            Task {
-                                if item.read {
-                                    await store.markChangelogsUnread(ids: [item.id])
-                                } else {
-                                    await store.markChangelogsRead(ids: [item.id])
+                    if !store.configuration.isIntake {
+                        HStack {
+                            Spacer()
+                            Button(item.read ? "Mark unread" : "Mark read") {
+                                Task {
+                                    if item.read {
+                                        await store.markChangelogsUnread(ids: [item.id])
+                                    } else {
+                                        await store.markChangelogsRead(ids: [item.id])
+                                    }
                                 }
                             }
+                            .buttonStyle(.borderless)
+                            .font(.caption2.weight(.medium))
                         }
-                        .buttonStyle(.borderless)
-                        .font(.caption2.weight(.medium))
+                        .padding(.top, 2)
                     }
-                    .padding(.top, 2)
                 }
             }
         }
         .padding(10)
-        .background(.quaternary.opacity(item.read ? 0.2 : 0.4), in: RoundedRectangle(cornerRadius: 8))
+        .glinkCard()
     }
 
     private var requestsList: some View {
@@ -301,7 +331,7 @@ public struct GlinkNotificationsPopover: View {
                         Task { _ = await store.loadRequests(status: filter) }
                     }
                     .buttonStyle(.bordered)
-                    .tint(requestFilter == filter ? .accentColor : .secondary)
+                    .tint(requestFilter == filter ? .primary : .secondary)
                     .controlSize(.mini)
                 }
                 Spacer()
@@ -313,9 +343,9 @@ public struct GlinkNotificationsPopover: View {
             if store.isLoadingRequests && store.requests.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.requests.isEmpty {
+            } else if store.requests.isEmpty && store.nextReportsCursor == nil {
                 ContentUnavailableView(
-                    "No Requests",
+                    store.configuration.isIntake ? "No Reports" : "No Requests",
                     systemImage: "tray"
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -324,6 +354,10 @@ public struct GlinkNotificationsPopover: View {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(store.requests) { item in
                             requestRow(item)
+                        }
+                        if store.nextReportsCursor != nil {
+                            Button("Load more") { Task { await store.loadMoreReports() } }
+                                .disabled(store.isLoadingRequests)
                         }
                     }
                     .padding(12)
@@ -336,7 +370,7 @@ public struct GlinkNotificationsPopover: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {
                 Circle()
-                    .fill(item.unread ? Color.red : Color.clear)
+                    .fill(item.unread ? Color.accentColor : Color.clear)
                     .frame(width: 7, height: 7)
                     .padding(.top, 5)
 
@@ -368,7 +402,7 @@ public struct GlinkNotificationsPopover: View {
                             GlinkPill(text: category.name, tint: .secondary)
                         }
                         if item.unread, let badge = GlinkUIHelpers.unreadReasonLabel(item.unreadReason) {
-                            GlinkPill(text: badge, tint: .red)
+                            GlinkPill(text: badge, tint: .secondary)
                         }
                         Spacer()
                         if item.commentCount > 0 {
@@ -387,23 +421,25 @@ public struct GlinkNotificationsPopover: View {
                 Task { _ = await store.openThread(id: item.id) }
             }
 
-            HStack {
-                Spacer()
-                Button(item.unread ? "Mark read" : "Mark unread") {
-                    Task {
-                        if item.unread {
-                            await store.markRequestRead(id: item.id)
-                        } else {
-                            await store.markRequestUnread(id: item.id)
+            if !store.configuration.isIntake {
+                HStack {
+                    Spacer()
+                    Button(item.unread ? "Mark read" : "Mark unread") {
+                        Task {
+                            if item.unread {
+                                await store.markRequestRead(id: item.id)
+                            } else {
+                                await store.markRequestUnread(id: item.id)
+                            }
                         }
                     }
+                    .buttonStyle(.borderless)
+                    .font(.caption2.weight(.medium))
                 }
-                .buttonStyle(.borderless)
-                .font(.caption2.weight(.medium))
             }
         }
         .padding(10)
-        .background(.quaternary.opacity(item.unread ? 0.4 : 0.2), in: RoundedRectangle(cornerRadius: 8))
+        .glinkCard()
     }
 
     // MARK: - Footer
@@ -489,8 +525,20 @@ public struct GlinkNotificationsPopover: View {
     private func loadActiveTab(forceSeen: Bool) async {
         switch selectedTab {
         case .whatsNew:
+            if store.configuration.isIntake {
+                if displayedDigest != nil { return }
+                checkingVersion = true
+                await store.loadUpdateDigest()
+                checkingVersion = false
+                guard !Task.isCancelled, selectedTab == .whatsNew else { return }
+                if let digest = store.digest {
+                    displayedDigest = digest
+                    return
+                }
+            }
             _ = await store.loadChangelogs()
-            if forceSeen && !didMarkChangelogsSeen {
+            guard !Task.isCancelled, selectedTab == .whatsNew else { return }
+            if forceSeen && !didMarkChangelogsSeen && store.errorMessage == nil {
                 didMarkChangelogsSeen = true
                 // Seen ONLY: never auto-marks changelogs read!
                 await store.markChangelogsSeen()
@@ -543,7 +591,7 @@ public struct GlinkThreadView: View {
     private let thread: GlinkThread
 
     @State private var replyText: String = ""
-    @State private var uploadedAttachments: [GlinkUploadedAttachment] = []
+    @State private var draft = GlinkDraftFiles()
     @State private var isFileImporterPresented: Bool = false
     @State private var isUploading: Bool = false
     @State private var uploadError: String?
@@ -566,23 +614,27 @@ public struct GlinkThreadView: View {
 
                 Spacer()
 
-                Button(thread.unread ? "Mark read" : "Mark unread") {
-                    Task {
-                        if thread.unread {
-                            await store.markRequestRead(id: thread.id)
-                        } else {
-                            await store.markRequestUnread(id: thread.id)
+                if !store.configuration.isIntake {
+                    Button(thread.unread ? "Mark read" : "Mark unread") {
+                        Task {
+                            if thread.unread {
+                                await store.markRequestRead(id: thread.id)
+                            } else {
+                                await store.markRequestUnread(id: thread.id)
+                            }
                         }
                     }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
 
-                Button(thread.closed ? "Reopen" : "Close") {
-                    Task { _ = try? await store.toggleClosed(requestId: thread.id) }
+                    Button(thread.closed ? "Reopen" : "Close") {
+                        Task { _ = try? await store.toggleClosed(requestId: thread.id) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else if !thread.claimed {
+                    GlinkClaimButton(store: store, reportID: thread.id, link: nil)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -651,7 +703,7 @@ public struct GlinkThreadView: View {
                                 Text(authorDisplayName(comment.author))
                                     .font(.caption.weight(.semibold))
                                 if comment.author.kind == .owner {
-                                    GlinkPill(text: "Team", tint: .accentColor)
+                                    GlinkPill(text: "Team", tint: .secondary)
                                 }
                                 Spacer()
                                 Text(comment.createdAt, style: .relative)
@@ -668,12 +720,7 @@ public struct GlinkThreadView: View {
                             }
                         }
                         .padding(10)
-                        .background(
-                            comment.author.kind == .owner
-                                ? Color.accentColor.opacity(0.08)
-                                : Color.secondary.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 8)
-                        )
+                        .glinkCard()
                     }
                 }
                 .padding(12)
@@ -682,10 +729,10 @@ public struct GlinkThreadView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                if !uploadedAttachments.isEmpty {
+                if !draft.files.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(uploadedAttachments) { att in
+                            ForEach(draft.files) { att in
                                 HStack(spacing: 4) {
                                     Image(systemName: GlinkUploadConstraints.isVideoMIME(att.mimeType) ? "film" : "photo")
                                         .font(.caption2)
@@ -693,7 +740,7 @@ public struct GlinkThreadView: View {
                                         .font(.caption2)
                                         .lineLimit(1)
                                     Button {
-                                        uploadedAttachments.removeAll { $0.id == att.id }
+                                        draft.files.removeAll { $0.id == att.id }
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.caption2)
@@ -747,6 +794,7 @@ public struct GlinkThreadView: View {
                 }
             }
             .padding(10)
+            .disabled(thread.locked == true || isUploading || store.isSubmitting)
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,
@@ -777,7 +825,9 @@ public struct GlinkThreadView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(attachments) { attachment in
-                    if let url = URL(string: attachment.url), GlinkUploadConstraints.isImageMIME(attachment.mimeType) {
+                    if store.configuration.isIntake || attachment.requiresAuth == true {
+                        GlinkPrivateAttachment(store: store, attachment: attachment)
+                    } else if let url = URL(string: attachment.url), GlinkUploadConstraints.isImageMIME(attachment.mimeType) {
                         Button {
                             Task { await store.openExternalURL(url) }
                         } label: {
@@ -823,12 +873,11 @@ public struct GlinkThreadView: View {
         for url in urls {
             do {
                 let file = try GlinkUIHelpers.readSecurityScopedFile(url)
-                let uploaded = try await store.uploadAttachment(
-                    data: file.data,
+                try await draft.add(
+                    store: store, data: file.data,
                     fileName: file.fileName,
                     mimeType: file.mimeType
                 )
-                uploadedAttachments.append(uploaded)
             } catch {
                 uploadError = error.localizedDescription
             }
@@ -837,16 +886,18 @@ public struct GlinkThreadView: View {
 
     private func sendReply() async {
         let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isUploading else { return }
+        isUploading = true
+        defer { isUploading = false }
 
         do {
             _ = try await store.replyToThread(
                 requestId: thread.id,
                 text: trimmed,
-                imageIds: uploadedAttachments.map(\.imageId)
+                imageIds: try await draft.send(store: store)
             )
             replyText = ""
-            uploadedAttachments = []
+            draft.files = []
             uploadError = nil
         } catch {
             uploadError = error.localizedDescription
