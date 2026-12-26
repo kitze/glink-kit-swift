@@ -239,9 +239,7 @@ public struct GlinkNotificationsPopover: View {
                         if let version = item.version, !version.isEmpty {
                             GlinkPill(text: version.hasPrefix("v") ? version : "v\(version)", tint: .secondary)
                         }
-                        Text(item.publishedAt, style: .date)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        GlinkDateLabel(date: item.publishedAt)
                         Spacer()
                         if let url = URL(string: item.url) {
                             Button {
@@ -420,9 +418,7 @@ public struct GlinkNotificationsPopover: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        Text(item.updatedAt, style: .relative)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        GlinkDateLabel(date: item.updatedAt)
                     }
                 }
             }
@@ -667,9 +663,7 @@ public struct GlinkThreadView: View {
                                 GlinkPill(text: category.name, tint: .secondary)
                             }
                             Spacer()
-                            Text(thread.createdAt, style: .date)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            GlinkDateLabel(date: thread.createdAt)
                         }
 
                         Text(thread.title)
@@ -698,9 +692,7 @@ public struct GlinkThreadView: View {
                                     Text(event.event)
                                         .font(.caption2.weight(.medium))
                                     Spacer()
-                                    Text(event.createdAt, style: .relative)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    GlinkDateLabel(date: event.createdAt)
                                 }
                                 .foregroundStyle(.secondary)
                             }
@@ -716,9 +708,7 @@ public struct GlinkThreadView: View {
                                     GlinkPill(text: "Team", tint: .secondary)
                                 }
                                 Spacer()
-                                Text(comment.createdAt, style: .relative)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                GlinkDateLabel(date: comment.createdAt)
                             }
 
                             Text(comment.text)

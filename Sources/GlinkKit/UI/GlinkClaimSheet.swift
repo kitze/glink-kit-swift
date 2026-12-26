@@ -184,9 +184,7 @@ public struct GlinkClaimSheet: View {
                     if !req.sourceApp.isEmpty {
                         GlinkPill(text: req.sourceApp, tint: .secondary)
                     }
-                    Text(req.createdAt, style: .date)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    GlinkDateLabel(date: req.createdAt)
                 }
             }
 

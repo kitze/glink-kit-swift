@@ -168,7 +168,7 @@
 <br>
 <!-- readme-sync:header:end -->
 
-# GlinkKit 0.3.0
+# GlinkKit 0.3.2
 
 Native Swift 6 reporting and What's New for macOS 14+ and iOS 17+. Zero third-party dependencies.
 
