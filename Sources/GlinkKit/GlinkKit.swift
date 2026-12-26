@@ -136,6 +136,41 @@ enum GlinkUIHelpers {
     }
 }
 
+/// Keep the label and progress indicator paired with their fill, independent of host tint.
+struct GlinkActionButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+
+    var prominent: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        let primary: Color = colorScheme == .dark ? .white : .black
+        let inverse: Color = colorScheme == .dark ? .black : .white
+        let foreground = prominent ? inverse : primary
+        let compact = controlSize == .small || controlSize == .mini
+
+        configuration.label
+            .foregroundStyle(foreground)
+            .tint(foreground)
+            .font(controlSize == .mini ? .caption : compact ? .callout : .body)
+            .fontWeight(.medium)
+            #if os(macOS)
+            // Native macOS spinners can follow the appearance instead of the tint.
+            .environment(\.colorScheme, foreground == .white ? .dark : .light)
+            .padding(.horizontal, compact ? 8 : 12)
+            .padding(.vertical, compact ? 3 : 5)
+            #else
+            .padding(.horizontal, compact ? 12 : 16)
+            .padding(.vertical, compact ? 6 : 9)
+            #endif
+            .background(prominent ? primary : primary.opacity(0.1), in: Capsule())
+            .contentShape(Capsule())
+            .compositingGroup()
+            .opacity(!isEnabled ? 0.6 : configuration.isPressed ? 0.75 : 1)
+    }
+}
+
 // MARK: - Shared Pill & Inline Desktop OTP Views
 
 struct GlinkPill: View {
@@ -192,7 +227,7 @@ struct GlinkDesktopAuthInlineView: View {
                             Text("Send Code")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(GlinkActionButtonStyle())
                     .disabled(isBusy || !isValidEmail(email))
                 }
             } else {
@@ -238,7 +273,7 @@ struct GlinkDesktopAuthInlineView: View {
                             Text("Verify")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(GlinkActionButtonStyle())
                     .disabled(isBusy || code.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
                 }
             }

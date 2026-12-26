@@ -226,7 +226,7 @@ public struct GlinkClaimSheet: View {
                 Button("Done") {
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(GlinkActionButtonStyle())
             } else {
                 Button("Cancel") {
                     dismiss()
@@ -243,7 +243,7 @@ public struct GlinkClaimSheet: View {
                         Text(confirmTitle)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(GlinkActionButtonStyle())
                 .disabled(!canConfirm)
             }
         }

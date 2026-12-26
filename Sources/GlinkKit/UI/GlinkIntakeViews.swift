@@ -140,7 +140,7 @@ struct GlinkClaimButton: View {
             } label: {
                 Label("Claim on Glink", systemImage: "arrow.up.right.square")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(GlinkActionButtonStyle())
             .disabled(busy)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }

@@ -12,6 +12,7 @@ import UIKit
 /// Native report form. Desktop sign-in and email verification apply only to host BFFs.
 public struct GlinkReportSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable private var store: GlinkStore
 
     private let initialCategoryName: String?
@@ -45,14 +46,14 @@ public struct GlinkReportSheet: View {
     public init(
         store: GlinkStore,
         initialCategoryName: String? = nil,
-        includeDiagnosticsByDefault: Bool = false,
+        includeDiagnosticsByDefault: Bool? = nil,
         metadataProvider: (@Sendable () -> [String: GlinkJSONValue])? = nil,
         onSubmitted: ((GlinkCreatedRequest) -> Void)? = nil
     ) {
         self.store = store
         self.initialCategoryName = initialCategoryName
-        self.initialIncludeDiagnostics = includeDiagnosticsByDefault
-        self._includeDiagnostics = State(initialValue: includeDiagnosticsByDefault)
+        self.initialIncludeDiagnostics = includeDiagnosticsByDefault ?? store.configuration.includeDiagnosticsByDefault
+        self._includeDiagnostics = State(initialValue: initialIncludeDiagnostics)
         self.metadataProvider = metadataProvider
         self.onSubmitted = onSubmitted
     }
@@ -95,7 +96,9 @@ public struct GlinkReportSheet: View {
                     GlinkClaimButton(store: store, reportID: submitted.id, link: submitted.link)
                     Text("The link works once for 1 hour.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                    Button("Done") { dismiss() }
+                        .buttonStyle(GlinkActionButtonStyle())
+                        .keyboardShortcut(.defaultAction)
                 }
                 .padding(28)
                 .frame(minWidth: 300)
@@ -229,7 +232,7 @@ public struct GlinkReportSheet: View {
                         Text("Submit")
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(GlinkActionButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canSubmit)
             }
@@ -416,17 +419,27 @@ public struct GlinkReportSheet: View {
     }
 
     private var diagnosticsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        #if os(macOS)
+        let controls = HStackLayout(spacing: 8)
+        #else
+        // Keep the switch in place when the preview button appears.
+        let controls = VStackLayout(alignment: .leading, spacing: 8)
+        #endif
+        return VStack(alignment: .leading, spacing: 8) {
+            controls {
                 Toggle("Include sanitized diagnostics", isOn: $includeDiagnostics)
                     #if os(macOS)
                     .toggleStyle(.checkbox)
+                    #else
+                    // The native switch thumb is white in both appearances.
+                    .tint(Color(white: colorScheme == .dark ? 0.52 : 0.24))
                     #endif
                     .font(.caption)
                     .disabled(store.isSubmitting)
 
+                #if os(macOS)
                 Spacer()
-
+                #endif
                 if includeDiagnostics {
                     Button(isDiagnosticsPreviewExpanded ? "Hide preview" : "Preview diagnostics") {
                         toggleDiagnosticsPreview()
@@ -733,7 +746,7 @@ private struct GlinkEmailVerificationCard: View {
                 } else if challengeId != nil {
                     Spacer()
                     Button("Verify") { Task { await confirm() } }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(GlinkActionButtonStyle())
                         .disabled(!GlinkStore.isValidVerificationCode(code))
                 }
             }

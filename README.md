@@ -291,6 +291,8 @@ struct ToolbarView: View {
 }
 ```
 
+The report sheet starts with diagnostics off. With a diagnostics provider, set `includeDiagnosticsByDefault: true` on the configuration to start with the toggle on. Pass `true` or `false` to the bell, popover, or sheet to override that default. Users can change the toggle before submitting.
+
 ## Opening Report Sheet Directly (Spotlight / Menu Bar)
 
 ```swift

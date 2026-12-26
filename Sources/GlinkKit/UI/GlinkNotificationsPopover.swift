@@ -13,6 +13,7 @@ public struct GlinkNotificationsPopover: View {
     }
 
     @Bindable private var store: GlinkStore
+    private let includeDiagnosticsByDefault: Bool?
     @State private var selectedTab: Tab = .whatsNew
     @State private var requestFilter: GlinkRequestStatusFilter = .all
     @State private var isReportSheetPresented: Bool = false
@@ -21,8 +22,13 @@ public struct GlinkNotificationsPopover: View {
     @State private var checkingVersion = false
     @State private var didMarkChangelogsSeen: Bool = false
 
-    public init(store: GlinkStore, initialTab: Tab = .whatsNew) {
+    public init(
+        store: GlinkStore,
+        initialTab: Tab = .whatsNew,
+        includeDiagnosticsByDefault: Bool? = nil
+    ) {
         self.store = store
+        self.includeDiagnosticsByDefault = includeDiagnosticsByDefault
         self._selectedTab = State(initialValue: initialTab)
     }
 
@@ -63,10 +69,7 @@ public struct GlinkNotificationsPopover: View {
         .background(.regularMaterial)
         .tint(.primary)
         .sheet(isPresented: $isReportSheetPresented) {
-            GlinkReportSheet(store: store, onSubmitted: { _ in
-                store.closeActiveThread()
-                selectedTab = .requests
-            })
+            reportSheet
         }
         .sheet(isPresented: $isClaimSheetPresented) {
             GlinkClaimSheet(store: store)
@@ -79,6 +82,17 @@ public struct GlinkNotificationsPopover: View {
                 await loadActiveTab(forceSeen: true)
             }
         }
+    }
+
+    var reportSheet: GlinkReportSheet {
+        GlinkReportSheet(
+            store: store,
+            includeDiagnosticsByDefault: includeDiagnosticsByDefault,
+            onSubmitted: { _ in
+                store.closeActiveThread()
+                selectedTab = .requests
+            }
+        )
     }
 
     // MARK: - Header
@@ -99,7 +113,7 @@ public struct GlinkNotificationsPopover: View {
                 Label("Report", systemImage: "plus")
                     .font(.caption.weight(.medium))
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(GlinkActionButtonStyle())
             .controlSize(.small)
         }
         .padding(.horizontal, 12)
@@ -216,7 +230,7 @@ public struct GlinkNotificationsPopover: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Circle()
-                    .fill(store.isNew(item) ? Color.accentColor : Color.clear)
+                    .fill(store.isNew(item) ? Color.primary : Color.clear)
                     .frame(width: 7, height: 7)
                     .padding(.top, 5)
 
@@ -326,8 +340,8 @@ public struct GlinkNotificationsPopover: View {
                         requestFilter = filter
                         Task { _ = await store.loadRequests(status: filter, startingVisit: false) }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(requestFilter == filter ? .primary : .secondary)
+                    .buttonStyle(GlinkActionButtonStyle(prominent: requestFilter == filter))
+                    .accessibilityAddTraits(requestFilter == filter ? .isSelected : [])
                     .controlSize(.mini)
                 }
                 Spacer()
@@ -366,7 +380,7 @@ public struct GlinkNotificationsPopover: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 8) {
                 Circle()
-                    .fill(item.unread ? Color.accentColor : Color.clear)
+                    .fill(item.unread ? Color.primary : Color.clear)
                     .frame(width: 7, height: 7)
                     .padding(.top, 5)
 
@@ -780,7 +794,7 @@ public struct GlinkThreadView: View {
                     Button("Send") {
                         Task { await sendReply() }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(GlinkActionButtonStyle())
                     .controlSize(.small)
                     .disabled(
                         store.isSubmitting

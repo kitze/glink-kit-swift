@@ -28,6 +28,9 @@ public struct GlinkConfiguration: Sendable {
     /// and caps output at 32 KB before previewing or attaching diagnostics to a report.
     public let diagnosticsProvider: (@Sendable () async -> String?)?
 
+    /// Initial state of the report sheet's diagnostics toggle. Does not affect direct submissions.
+    public let includeDiagnosticsByDefault: Bool
+
     /// Optional custom external URL opener (defaults to `NSWorkspace.shared.open` on macOS / `UIApplication.shared.open` on iOS in `GlinkStore`).
     public let openExternalURL: (@Sendable (URL) async -> Void)?
 
@@ -43,6 +46,7 @@ public struct GlinkConfiguration: Sendable {
         channelSlug: String? = nil,
         appSlug: String? = nil,
         diagnosticsProvider: (@Sendable () async -> String?)? = nil,
+        includeDiagnosticsByDefault: Bool = false,
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
     ) throws {
@@ -56,6 +60,7 @@ public struct GlinkConfiguration: Sendable {
         self.channelSlug = try channelSlug.map { try GlinkValidator.validateScopeSlug($0, label: "channelSlug") }
         self.appSlug = try appSlug.map { try GlinkValidator.validateScopeSlug($0, label: "appSlug") }
         self.diagnosticsProvider = diagnosticsProvider
+        self.includeDiagnosticsByDefault = includeDiagnosticsByDefault
         self.openExternalURL = openExternalURL
         self.urlSession = urlSession
     }
@@ -83,6 +88,7 @@ public struct GlinkConfiguration: Sendable {
         appVersion: String? = nil,
         tokenStore: (any GlinkTokenStorage)? = nil,
         diagnosticsProvider: (@Sendable () async -> String?)? = nil,
+        includeDiagnosticsByDefault: Bool = false,
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
     ) throws -> GlinkConfiguration {
@@ -97,7 +103,9 @@ public struct GlinkConfiguration: Sendable {
         let storage = tokenStore ?? GlinkKeychainTokenStore(service: service, account: "reporter-token")
         var config = try GlinkConfiguration(
             baseURL: base, tokenStore: storage, channelSlug: channel, appSlug: appSlug,
-            diagnosticsProvider: diagnosticsProvider, openExternalURL: openExternalURL,
+            diagnosticsProvider: diagnosticsProvider,
+            includeDiagnosticsByDefault: includeDiagnosticsByDefault,
+            openExternalURL: openExternalURL,
             urlSession: urlSession
         )
         config.intakeSettings = Intake(
@@ -127,6 +135,7 @@ public struct GlinkConfiguration: Sendable {
         deepLinkScheme: String? = nil,
         deviceName: String = GlinkConfiguration.defaultDeviceName(),
         diagnosticsProvider: (@Sendable () async -> String?)? = nil,
+        includeDiagnosticsByDefault: Bool = false,
         openExternalURL: (@Sendable (URL) async -> Void)? = nil,
         urlSession: URLSession? = nil
     ) throws -> GlinkConfiguration {
@@ -167,6 +176,7 @@ public struct GlinkConfiguration: Sendable {
             channelSlug: channelSlug,
             appSlug: appSlug,
             diagnosticsProvider: diagnosticsProvider,
+            includeDiagnosticsByDefault: includeDiagnosticsByDefault,
             openExternalURL: openExternalURL,
             urlSession: urlSession
         )
