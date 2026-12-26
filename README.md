@@ -113,7 +113,7 @@
     <td width="33%" valign="top">
       <a href="https://openprose.ai?ref=kitze%2Fglink-kit-swift&amp;utm_medium=sponsor&amp;utm_source=kitze.io"><img src="https://media.gifs.so/sponsors/kitze-io/openprose.png" width="40" alt="OpenProse logo"></a><br>
       <strong><a href="https://openprose.ai?ref=kitze%2Fglink-kit-swift&amp;utm_medium=sponsor&amp;utm_source=kitze.io">OpenProse</a></strong><br>
-      Reliable, event-driven multiagent workflows - in Markdown.
+      Reliable, event-driven multiagent workflows — in Markdown.
     </td>
     <td width="33%" valign="top">
       <a href="https://opentweet.io?ref=kitze%2Fglink-kit-swift&amp;utm_medium=sponsor&amp;utm_source=kitze.io"><img src="https://media.gifs.so/sponsors/kitze-io/opentweet.png" width="40" alt="OpenTweet logo"></a><br>
