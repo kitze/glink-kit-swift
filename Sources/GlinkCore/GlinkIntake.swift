@@ -1,5 +1,31 @@
 import Foundation
 
+extension GlinkConfiguration {
+    func validateClaimURL(_ url: URL) throws {
+        guard isIntake,
+              let safe = try? GlinkValidator.validateSafeRemoteURL(url.absoluteString),
+              safe.scheme?.lowercased() == baseURL.scheme?.lowercased(),
+              safe.host()?.lowercased() == baseURL.host()?.lowercased(),
+              safe.port == baseURL.port,
+              safe.path().hasPrefix("/claim/"),
+              safe.standardized.path().hasPrefix("/claim/"),
+              !safe.path().dropFirst("/claim/".count).isEmpty,
+              !safe.path(percentEncoded: false).split(separator: "/").contains("..") else {
+            throw GlinkAPIError(status: 400, code: "INVALID_CLAIM_URL", message: "Invalid claim link.")
+        }
+    }
+}
+
+extension GlinkValidator {
+    /// Omit malformed optional addresses so a typo never blocks a report.
+    public static func reporterEmail(_ raw: String?) -> String? {
+        guard let email = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              email.utf8.count <= 254,
+              email.wholeMatch(of: #/[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+/#) != nil else { return nil }
+        return email
+    }
+}
+
 extension GlinkClient {
     private func intakeData(
         _ path: String, method: String = "GET", query: [URLQueryItem] = [],
@@ -116,14 +142,17 @@ extension GlinkClient {
               }) else {
             throw GlinkAPIError(status: 400, message: "Report metadata must be flat, up to 32 fields and 4 KiB.")
         }
-        let email = reporterEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         let proof = try await proof()
         let payload = Payload(
             title: title, content: content, challengeId: proof.id, solution: proof.solution,
-            reporterEmail: email?.isEmpty == true ? nil : email, reporterName: reporterName,
+            reporterEmail: GlinkValidator.reporterEmail(reporterEmail), reporterName: reporterName,
             categoryId: categoryId, attachmentIds: attachmentIds, meta: metadata, public: isPublic
         )
-        return try await intakeJSON("reports", method: "POST", body: JSONEncoder().encode(payload))
+        let submission: GlinkSubmission = try await intakeJSON(
+            "reports", method: "POST", body: JSONEncoder().encode(payload)
+        )
+        try configuration.validateClaimURL(submission.claimUrl)
+        return submission
     }
 
     public func getReports(cursor: String? = nil, limit: Int? = nil) async throws -> GlinkReports {
@@ -156,6 +185,10 @@ extension GlinkClient {
     }
 
     public func claimLink(for id: String) async throws -> GlinkClaimLink {
-        try await intakeJSON("reports/\(GlinkValidator.validateRequestID(id))/claim-link", method: "POST")
+        let link: GlinkClaimLink = try await intakeJSON(
+            "reports/\(GlinkValidator.validateRequestID(id))/claim-link", method: "POST"
+        )
+        try configuration.validateClaimURL(link.claimUrl)
+        return link
     }
 }

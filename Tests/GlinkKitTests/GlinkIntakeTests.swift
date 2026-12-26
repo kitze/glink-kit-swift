@@ -21,7 +21,7 @@ private struct IntakeFixture {
     func close() {
         MockHTTPStore.shared.unregister(hosts: [host])
         if let scope = try? config().intakeSettings?.scope {
-            for suffix in ["/since", "/version"] { UserDefaults.standard.removeObject(forKey: scope + suffix) }
+            for suffix in ["/since", "/newsSince", "/repliesSince", "/version"] { UserDefaults.standard.removeObject(forKey: scope + suffix) }
         }
     }
 }
@@ -50,20 +50,18 @@ private func validProof(_ value: String?) -> Bool {
 
 @MainActor
 final class GlinkIntakeTests: XCTestCase {
-    func testProofCountsPartialBytesAndRejectsExpiredChallenges() async throws {
+    func testProofCountsPartialBytesDespiteDeviceClockSkew() async throws {
         let challenge = try GlinkJSONCoding.makeDecoder().decode(GlinkChallenge.self, from: Data(challengeResponse("a").utf8))
         let solution = try await challenge.solve()
         XCTAssertTrue(validProof(solution))
         let counter = try XCTUnwrap(Int(solution))
         XCTAssertFalse((0..<counter).contains { validProof(String($0)) })
-        let expired = GlinkChallenge(
+        let skewed = GlinkChallenge(
             challengeId: "b", nonce: "fixture", difficultyBits: 17, algorithm: challenge.algorithm,
             inputFormat: challenge.inputFormat, expiresAt: .distantPast
         )
-        do {
-            _ = try await expired.solve()
-            XCTFail("Accepted expired challenge")
-        } catch let error as GlinkAPIError { XCTAssertEqual(error.code, "INVALID_POW") }
+        let skewedSolution = try await skewed.solve()
+        XCTAssertTrue(validProof(skewedSolution))
     }
 
     func testKeychainReporterSurvivesRecreationAndKeyRotation() async throws {
@@ -112,7 +110,7 @@ final class GlinkIntakeTests: XCTestCase {
         let host = fixture.host
         let now = Date()
         let expiry = GlinkJSONCoding.formatISO8601(now.addingTimeInterval(3600))
-        let link = #""claimUrl":"https://example.org/claim/test","claimExpiresAt":"\#(expiry)""#
+        let link = #""claimUrl":"https://\#(host)/claim/test","claimExpiresAt":"\#(expiry)""#
         MockHTTPStore.shared.register(hosts: [host]) { request in
             XCTAssertEqual(request.method, "POST")
             XCTAssertTrue(request.header("X-Glink-Intake-Key") == "fixture")
@@ -175,6 +173,8 @@ final class GlinkIntakeTests: XCTestCase {
             XCTAssertTrue(request.header("X-Glink-Intake-Key") == "fixture")
             XCTAssertTrue(request.header("X-Glink-Reporter-Token")?.count == 64)
             switch (request.method, request.url.path) {
+            case ("GET", "/api/intake/v1/status"):
+                return jsonResponse(#"{"checkedAt":"2026-01-01T00:00:00Z","unreadCount":0,"unreadChangelogs":0,"unreadReplies":0}"#)
             case ("GET", "/api/intake/v1/reports"):
                 return jsonResponse(#"{"reports":[\#(report)],"nextCursor":"page2"}"#)
             case ("GET", "/api/intake/v1/reports/r"):
@@ -220,7 +220,7 @@ extension GlinkIntakeTests {
             if request.url.path == "/api/intake/v1/status" {
                 XCTAssertTrue(request.header("X-Glink-Reporter-Token") != nil)
                 let count = MockHTTPStore.shared.requests(forHost: host).filter { $0.url.lastPathComponent == "status" }.count
-                let expected = [nil, "2026-01-01T12:00:01.123Z", "2026-01-01T12:00:01.123Z", "2026-01-01T12:00:03.123Z"]
+                let expected = [nil, "2026-01-01T12:00:01.123Z", "2026-01-01T12:00:01.123Z", "2026-01-01T12:00:03.123Z", "2026-01-01T12:00:01.123Z"]
                 guard expected.indices.contains(count - 1) else { throw URLError(.badURL) }
                 XCTAssertEqual(query["since"], expected[count - 1])
                 return jsonResponse("""
@@ -251,7 +251,10 @@ extension GlinkIntakeTests {
         XCTAssertEqual(store.changelogs.first?.channel, "stable")
         XCTAssertEqual(store.totalUnread, 3)
         await store.markChangelogsSeen()
-        XCTAssertEqual(store.totalUnread, 0)
+        XCTAssertEqual(store.unreadChangelogs, 0)
+        XCTAssertEqual(store.unreadRequests, 1)
+        XCTAssertEqual(store.totalUnread, 1)
+        XCTAssertEqual(store.status?.totalUnread, 1)
         XCTAssertEqual(store.changelogs.first?.read, false)
         await store.refreshStatus()
         let updated = try GlinkStore(configuration: fixture.config())
@@ -264,7 +267,7 @@ extension GlinkIntakeTests {
         updated.digestPresented()
         await updated.loadUpdateDigest()
         XCTAssertNil(updated.digest)
-        XCTAssertEqual(fixture.calls.count, 6)
+        XCTAssertEqual(fixture.calls.count, 7)
     }
 
     func testDigestInitialCurrentDowngradeAndOpenEndedUpgrade() async throws {
@@ -334,7 +337,7 @@ extension GlinkIntakeTests {
                 XCTAssertNil(json["emailProof"])
                 XCTAssertTrue(validProof(json["solution"] as? String))
                 return jsonResponse("""
-                {"report":\(report),"claimUrl":"https://example.org/claim/test","claimExpiresAt":"2099-01-01T01:00:00Z"}
+                {"report":\(report),"claimUrl":"https://\(fixture.host)/claim/test","claimExpiresAt":"2099-01-01T01:00:00Z"}
                 """, status: 201)
             default: throw URLError(.badURL)
             }
@@ -344,5 +347,243 @@ extension GlinkIntakeTests {
         XCTAssertEqual(fixture.calls.map(\.url.lastPathComponent), ["challenge", "reports"])
         XCTAssertNotNil(store.submittedClaim)
         XCTAssertFalse(store.needsDesktopAuth)
+    }
+}
+
+extension GlinkIntakeTests {
+    func testClaimURLsPinnedForSubmissionRenewalAndOpening() async throws {
+        let host = "glink.so"
+        let config = try GlinkConfiguration.intake(
+            username: "test", slug: "demo", intakeKey: "fixture", tokenStore: GlinkMemoryTokenStore(),
+            openExternalURL: { _ in XCTFail("External opener received an unsafe claim link") },
+            urlSession: makeMockURLSession()
+        )
+        let store = GlinkStore(configuration: config)
+        defer { MockHTTPStore.shared.unregister(hosts: [host]) }
+        for raw in ["https://evil.invalid/claim/abc", "http://localhost/claim/abc",
+                    "https://glink.so:8443/claim/abc", "https://glink.so/other/abc",
+                    "https://glink.so/claim/../other", "https://glink.so/claim/%2e%2e/other"] {
+            let json = #"{"report":\#(report),"claimUrl":"\#(raw)","claimExpiresAt":"2020-01-01T01:00:00Z"}"#
+            MockHTTPStore.shared.register(hosts: [host]) { request in
+                if request.url.lastPathComponent == "challenge" { return jsonResponse(challengeResponse("claim")) }
+                return jsonResponse(json, status: 201)
+            }
+            do {
+                _ = try await store.client.submitReport(title: "Crash", content: "Details")
+                XCTFail("Accepted an unsafe claim link on submission")
+            } catch let error as GlinkAPIError { XCTAssertEqual(error.code, "INVALID_CLAIM_URL") }
+            do {
+                _ = try await store.client.claimLink(for: "r")
+                XCTFail("Accepted an unsafe renewed claim link")
+            } catch let error as GlinkAPIError { XCTAssertEqual(error.code, "INVALID_CLAIM_URL") }
+            let untrusted = try GlinkJSONCoding.makeDecoder().decode(GlinkClaimLink.self, from: Data(json.utf8))
+            do {
+                try await store.openClaimLink(untrusted)
+                XCTFail("Opened an unsafe claim link")
+            } catch let error as GlinkAPIError { XCTAssertEqual(error.code, "INVALID_CLAIM_URL") }
+        }
+        let local = try GlinkConfiguration.intake(
+            username: "test", slug: "demo", intakeKey: "fixture", baseOrigin: URL(string: "http://localhost:3000")!
+        )
+        XCTAssertNoThrow(try local.validateClaimURL(URL(string: "http://localhost:3000/claim/abc")!))
+        XCTAssertThrowsError(try local.validateClaimURL(URL(string: "http://localhost/claim/abc")!))
+        XCTAssertThrowsError(try local.validateClaimURL(URL(string: "https://localhost:3000/claim/abc")!))
+    }
+
+    func testFreshClaimIgnoresWallClockSkewAndInvalidEmailIsOmitted() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let client = try GlinkClient(configuration: fixture.config())
+        MockHTTPStore.shared.register(hosts: [fixture.host]) { request in
+            if request.url.lastPathComponent == "challenge" { return jsonResponse(challengeResponse("mail")) }
+            XCTAssertNil(try request.jsonObject()["reporterEmail"])
+            return jsonResponse("""
+            {"report":\(report),"claimUrl":"https://\(fixture.host)/claim/abc","claimExpiresAt":"2020-01-01T01:00:00Z"}
+            """, status: 201)
+        }
+        let sent = try await client.submitReport(title: "Crash", content: "Details", reporterEmail: "bad@")
+        XCTAssertFalse(sent.link.needsRefresh)
+        let renewed = try await client.claimLink(for: sent.report.id)
+        XCTAssertFalse(renewed.needsRefresh)
+    }
+
+    func testIndependentTabCheckpointsAndVisitDots() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let config = try fixture.config()
+        let store = GlinkStore(configuration: config)
+        let baseline = "2025-12-01T00:00:00Z"
+        let opened = "2026-02-01T00:00:00Z"
+        let scope = try XCTUnwrap(config.intakeSettings?.scope)
+        UserDefaults.standard.set(baseline, forKey: scope + "/since")
+        let withReply = report.replacingOccurrences(
+            of: #""commentCount":1"#, with: #""commentCount":1,"lastOwnerReplyAt":"2026-01-10T00:00:00Z""#
+        )
+        MockHTTPStore.shared.register(hosts: [fixture.host]) { request in
+            switch request.url.lastPathComponent {
+            case "status":
+                let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems
+                let since = query?.first { $0.name == "since" }?.value
+                let count = since == baseline ? 1 : 0
+                return jsonResponse("""
+                {"checkedAt":"\(opened)","unreadCount":\(count * 2),"unreadChangelogs":\(count),"unreadReplies":\(count)}
+                """)
+            case "changelogs": return jsonResponse(#"{"changelogs":[\#(releaseFixture)]}"#)
+            case "reports": return jsonResponse(#"{"reports":[\#(withReply)]}"#)
+            case "r": return jsonResponse(#"{"report":\#(withReply)}"#)
+            default: throw URLError(.badURL)
+            }
+        }
+        await store.refreshStatus()
+        XCTAssertEqual(store.totalUnread, 2)
+        await store.loadChangelogs()
+        await store.markChangelogsSeen()
+        XCTAssertTrue(store.isNew(try XCTUnwrap(store.changelogs.first)))
+        await store.refreshStatus()
+        XCTAssertEqual(store.unreadChangelogs, 0)
+        XCTAssertEqual(store.unreadRequests, 1)
+        XCTAssertEqual(store.status?.totalUnread, 1)
+        await store.loadRequests()
+        XCTAssertEqual(store.totalUnread, 0)
+        XCTAssertEqual(store.requests.first?.unread, true)
+        await store.loadRequests(status: .open, startingVisit: false)
+        await store.openThread(id: "r")
+        XCTAssertEqual(store.requests.first?.unread, true)
+        await store.refreshStatus()
+        await store.loadRequests()
+        XCTAssertEqual(store.requests.first?.unread, false)
+        XCTAssertEqual(store.totalUnread, 0)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: scope + "/repliesSince"), opened)
+    }
+
+    func testReportsFirstAndDirectThreadWithPrivateChangelog() async throws {
+        for directThread in [false, true] {
+            let fixture = IntakeFixture()
+            defer { fixture.close() }
+            let config = try fixture.config()
+            let store = GlinkStore(configuration: config)
+            let scope = try XCTUnwrap(config.intakeSettings?.scope)
+            let since = "2025-12-01T00:00:00Z"
+            let checked = "2026-01-20T00:00:00Z"
+            UserDefaults.standard.set(since, forKey: scope + "/newsSince")
+            UserDefaults.standard.set(since, forKey: scope + "/repliesSince")
+            MockHTTPStore.shared.register(hosts: [fixture.host]) { request in
+                switch request.url.lastPathComponent {
+                case "status":
+                    return jsonResponse("""
+                    {"checkedAt":"\(checked)","unreadCount":1,"unreadChangelogs":0,"unreadReplies":1}
+                    """)
+                case "reports": return jsonResponse(#"{"reports":[\#(report)]}"#)
+                case "r": return jsonResponse(#"{"report":\#(report)}"#)
+                case "changelogs": return jsonResponse(#"{"error":"Private","code":"CHANGELOG_NOT_PUBLIC"}"#, status: 404)
+                default: throw URLError(.badURL)
+                }
+            }
+            if directThread {
+                await store.refreshStatus()
+                await store.loadChangelogs()
+                XCTAssertNotNil(store.errorMessage)
+                await store.openThread(id: "r")
+            } else {
+                await store.loadRequests()
+                XCTAssertFalse(fixture.calls.contains { $0.url.lastPathComponent == "changelogs" })
+            }
+            XCTAssertNil(store.errorMessage)
+            XCTAssertEqual(store.unreadRequests, 0)
+            XCTAssertEqual(UserDefaults.standard.string(forKey: scope + "/repliesSince"), checked)
+            XCTAssertEqual(UserDefaults.standard.string(forKey: scope + "/newsSince"), since)
+        }
+    }
+
+    func testAttachmentRoutingAndGuestAttribution() throws {
+        let config = try IntakeFixture().config()
+        let bff = try GlinkConfiguration(baseURL: URL(string: "https://example.org/api/glink")!)
+        let url = URL(string: "https://example.org/image.png")!
+        let privateFile = GlinkAttachment(id: "a", url: url.absoluteString, mimeType: "image/png", requiresAuth: true)
+        let publicFile = GlinkAttachment(id: "b", url: url.absoluteString, mimeType: "image/png", requiresAuth: false)
+        let unsafe = GlinkAttachment(id: "c", url: "file:///tmp/test", mimeType: "image/png", requiresAuth: false)
+        XCTAssertEqual(GlinkAttachmentSource(privateFile, configuration: config), .privateFile)
+        XCTAssertEqual(GlinkAttachmentSource(publicFile, configuration: config), .remote(url))
+        XCTAssertEqual(GlinkAttachmentSource(privateFile, configuration: bff), .remote(url))
+        XCTAssertEqual(GlinkAttachmentSource(unsafe, configuration: config), .unavailable)
+        let json = comment.replacingOccurrences(of: "reporter", with: "guest")
+        for mine in [true, false] {
+            let data = Data(json.replacingOccurrences(of: #""mine":true"#, with: "\"mine\":\(mine)").utf8)
+            let decoded = try GlinkJSONCoding.makeDecoder().decode(GlinkReportComment.self, from: data)
+            XCTAssertEqual(GlinkThreadView.authorDisplayName(decoded.comment), mine ? "You" : "Guest")
+        }
+    }
+}
+
+extension GlinkIntakeTests {
+    func testRetryReusesOnlyFreshPendingFiles() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let store = try GlinkStore(configuration: fixture.config())
+        MockHTTPStore.shared.register(hosts: [fixture.host]) { request in
+            if request.url.lastPathComponent == "challenge" { return jsonResponse(challengeResponse("file")) }
+            let count = fixture.calls.filter { $0.url.lastPathComponent == "attachments" }.count
+            return jsonResponse("""
+            {"attachment":{"id":"a\(count)","url":"https://example.org/a","mimeType":"image/png","requiresAuth":true}}
+            """, status: 201)
+        }
+        let draft = GlinkDraftFiles()
+        try await draft.add(store: store, data: Data([1]), fileName: "file.png", mimeType: "image/png")
+        let first = try await draft.send(store: store)
+        draft.invalidateMissingUploads(after: GlinkAPIError(status: 429, message: "Retry later"))
+        let cached = try await draft.send(store: store)
+        XCTAssertEqual(first, ["a1"])
+        XCTAssertEqual(cached, first)
+        draft.files[0].uploadedAt = .now.advanced(by: .seconds(-7201))
+        let replaced = try await draft.send(store: store)
+        XCTAssertEqual(replaced, ["a2"])
+        for (index, status) in [404, 410].enumerated() {
+            draft.invalidateMissingUploads(after: GlinkAPIError(status: status, message: "Gone"))
+            let retry = try await draft.send(store: store)
+            XCTAssertEqual(retry, ["a\(index + 3)"])
+        }
+    }
+
+    func testDiagnosticsSnapshotBoundedAndCheckedBeforeUploading() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let large = String(repeating: "x", count: 15_000)
+        let config = try GlinkConfiguration.intake(
+            username: "test", slug: "demo", intakeKey: "fixture",
+            baseOrigin: URL(string: "https://\(fixture.host)")!, tokenStore: fixture.storage,
+            diagnosticsProvider: { large }, urlSession: makeMockURLSession()
+        )
+        let store = GlinkStore(configuration: config)
+        let collected = await store.collectDiagnostics()
+        let capped = try XCTUnwrap(collected)
+        XCTAssertLessThanOrEqual(capped.utf8.count, 8_000)
+        XCTAssertTrue(capped.hasSuffix(GlinkStore.diagnosticsTruncationMarker))
+        let content = try await store.prepareReportContent(
+            title: "Test", content: "Details", includeDiagnostics: true, precollectedDiagnostics: large
+        )
+        XCTAssertEqual(content, GlinkStore.composeReportContent("Details", diagnostics: capped))
+        do {
+            _ = try await store.prepareReportContent(
+                title: "Test", content: String(repeating: "x", count: 9_999),
+                includeDiagnostics: true, precollectedDiagnostics: large
+            )
+            XCTFail("Accepted an oversized report")
+        } catch let error as GlinkAPIError { XCTAssertEqual(error.status, 400) }
+        XCTAssertTrue(fixture.calls.isEmpty)
+    }
+
+    func testCancelledDigestDoesNotShowAnError() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let config = try fixture.config()
+        let store = GlinkStore(configuration: config)
+        let scope = try XCTUnwrap(config.intakeSettings?.scope)
+        UserDefaults.standard.set("5.0.0", forKey: scope + "/version")
+        MockHTTPStore.shared.register(hosts: [fixture.host]) { _ in throw CancellationError() }
+        let task = Task { await store.loadUpdateDigest() }
+        task.cancel()
+        await task.value
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: scope + "/version"), "5.0.0")
     }
 }

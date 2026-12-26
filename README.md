@@ -234,9 +234,10 @@ Pass the running build's channel. Status, history and the digest all send
 rules, including prerelease tags and custom slugs. Stable excludes previews,
 beta includes stable, and alpha includes both. Unknown channels return no releases.
 
-The bell saves the first server checkpoint. Later polls preserve it until the
-person opens What's New. Intake counts releases and owner replies together.
-The checkpoint and version are scoped by origin, project, app and channel.
+The bell counts releases and owner replies separately. Opening What's New advances
+only the news checkpoint. Opening My Reports or a thread advances the reply
+checkpoint. Both use server time and keep the new item dots visible during the
+visit. Checkpoints and versions are scoped by origin, project, app and channel.
 
 The popover shows a combined digest on upgrade and keeps full history available.
 The current version defaults to `CFBundleShortVersionString`. First install,

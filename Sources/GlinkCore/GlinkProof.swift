@@ -14,12 +14,13 @@ struct GlinkChallenge: Decodable, Sendable {
               (1...18).contains(difficultyBits), !nonce.isEmpty else {
             throw GlinkAPIError(status: 400, code: "INVALID_POW", message: "Unsupported challenge.")
         }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(300))
         let worker = Task.detached(priority: .utility) {
             var counter = 0
             while true {
                 if counter.isMultiple(of: 512) {
                     try Task.checkCancellation()
-                    guard Date() < expiresAt else {
+                    guard ContinuousClock.now < deadline else {
                         throw GlinkAPIError(status: 400, code: "INVALID_POW", message: "Challenge expired. Try again.")
                     }
                 }

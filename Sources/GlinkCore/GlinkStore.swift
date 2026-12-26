@@ -18,8 +18,11 @@ public final class GlinkStore {
     public private(set) var digest: GlinkDigest?
     public private(set) var nextReportsCursor: String?
     public private(set) var submittedClaim: GlinkClaimLink?
-    private var checkedAt: String?
+    private var newsCheckedAt: String?
+    private var repliesCheckedAt: String?
+    // Row indicators use the checkpoint from before the tab opened, including pagination.
     private var newsSince: Date?
+    private var repliesSince: Date?
     private var reportsFilter: GlinkRequestStatusFilter = .all
 
     public private(set) var status: GlinkStatus?
@@ -91,15 +94,10 @@ public final class GlinkStore {
         do {
             let next: GlinkStatus
             if let settings = configuration.intakeSettings {
-                let key = settings.scope + "/since"
-                let since = UserDefaults.standard.string(forKey: key)
-                let result = try await client.getIntakeStatus(since: since)
-                checkedAt = result.checkedAt
-                if since == nil { UserDefaults.standard.set(result.checkedAt, forKey: key) }
+                next = try await refreshIntakeStatus(scope: settings.scope)
                 if UserDefaults.standard.string(forKey: settings.scope + "/version") == nil {
                     UserDefaults.standard.set(configuration.appVersion, forKey: settings.scope + "/version")
                 }
-                next = result.status
             } else {
                 next = try await client.getStatus()
             }
@@ -133,7 +131,7 @@ public final class GlinkStore {
                 appSlug: appSlug
             )
             if let settings = configuration.intakeSettings {
-                newsSince = UserDefaults.standard.string(forKey: settings.scope + "/since")
+                newsSince = UserDefaults.standard.string(forKey: settings.scope + "/newsSince")
                     .flatMap(GlinkJSONCoding.parseISO8601)
             }
             self.changelogs = response.changelogs
@@ -158,13 +156,28 @@ public final class GlinkStore {
 
     @discardableResult
     public func loadRequests(status filter: GlinkRequestStatusFilter = .all) async -> [GlinkRequestListItem] {
+        await loadRequests(status: filter, startingVisit: true)
+    }
+
+    @discardableResult
+    package func loadRequests(
+        status filter: GlinkRequestStatusFilter, startingVisit: Bool
+    ) async -> [GlinkRequestListItem] {
         isLoadingRequests = true
         defer { isLoadingRequests = false }
 
         do {
-            if configuration.isIntake {
+            if let settings = configuration.intakeSettings {
+                if startingVisit {
+                    if repliesCheckedAt == nil { _ = await refreshStatus() }
+                    repliesSince = UserDefaults.standard.string(forKey: settings.scope + "/repliesSince")
+                        .flatMap(GlinkJSONCoding.parseISO8601)
+                }
                 reportsFilter = filter
                 try await fetchReports(cursor: nil)
+                if startingVisit && reportsFilter == filter && !Task.isCancelled {
+                    markRepliesSeen()
+                }
                 return requests
             }
             let response = try await client.getRequests(status: filter)
@@ -195,7 +208,9 @@ public final class GlinkStore {
         do {
             let thread: GlinkThread
             if configuration.isIntake {
+                if repliesCheckedAt == nil { _ = await refreshStatus() }
                 thread = try await client.getReport(id: id).thread
+                if !Task.isCancelled { markRepliesSeen() }
             } else {
                 thread = try await client.getRequest(id: id)
             }
@@ -253,13 +268,13 @@ public final class GlinkStore {
     /// Advance the Intake checkpoint or mark BFF items seen. Manual read state is separate.
     public func markChangelogsSeen(ids: [String]? = nil) async {
         if let settings = configuration.intakeSettings {
-            guard let checkedAt else { return }
-            UserDefaults.standard.set(checkedAt, forKey: settings.scope + "/since")
+            guard let newsCheckedAt else { return }
+            UserDefaults.standard.set(newsCheckedAt, forKey: settings.scope + "/newsSince")
             for index in changelogs.indices { changelogs[index].seen = true }
             status?.unseenChangelogs = 0
             status?.unreadChangelogs = 0
-            status?.unreadRequests = 0
-            status?.totalUnread = 0
+            let remaining = unreadRequests
+            status?.totalUnread = remaining
             return
         }
         let targetIDs: Set<String>
@@ -717,14 +732,18 @@ public final class GlinkStore {
         return longest
     }
 
+    private var diagnosticsLimit: Int {
+        configuration.isIntake ? 8_000 : Self.maxDiagnosticsBytes
+    }
+
     /// Runs `configuration.diagnosticsProvider` off the main thread on a utility background task,
-    /// applying built-in PII/secret redaction and the 32 KB cap.
+    /// applying built-in redaction and the Intake (8 KB) or BFF (32 KiB) cap.
     /// Returns a sanitized non-empty string, or `nil` when unconfigured, empty, or cancelled.
     public func collectDiagnostics() async -> String? {
         guard let provider = configuration.diagnosticsProvider else {
             return nil
         }
-        let limit = configuration.isIntake ? 8_000 : Self.maxDiagnosticsBytes
+        let limit = diagnosticsLimit
         let detached = Task.detached(priority: .utility) { () -> String? in
             guard !Task.isCancelled else { return nil }
             guard let raw = await provider() else { return nil }
@@ -750,6 +769,35 @@ public final class GlinkStore {
         return "\(trimmedContent)\n\n---\n### Diagnostics\n\(fence)\n\(rawDiagnostics)\n\(fence)"
     }
 
+    /// Prepare exactly the text that will be sent before starting single-use uploads.
+    package func prepareReportContent(
+        title: String, content: String, includeDiagnostics: Bool, precollectedDiagnostics: String?
+    ) async throws -> String {
+        let resolvedDiagnostics: String?
+        if includeDiagnostics {
+            if let precollected = precollectedDiagnostics {
+                // Always honor the exact previewed/approved snapshot without re-collecting un-previewed data.
+                resolvedDiagnostics = Self.sanitizeDiagnostics(precollected, maxBytes: diagnosticsLimit)
+            } else {
+                resolvedDiagnostics = await collectDiagnostics()
+            }
+        } else {
+            resolvedDiagnostics = nil
+        }
+
+        let finalContent = Self.composeReportContent(content, diagnostics: resolvedDiagnostics)
+
+        if configuration.isIntake {
+            guard title.count <= 200 else {
+                throw GlinkAPIError(status: 400, message: "Shorten the title to 200 characters.")
+            }
+            guard finalContent.count <= 10_000 else {
+                throw GlinkAPIError(status: 400, message: "Details and diagnostics must fit within 10,000 characters.")
+            }
+        }
+        return finalContent
+    }
+
     @discardableResult
     public func submitReport(
         title: String,
@@ -765,19 +813,10 @@ public final class GlinkStore {
         isSubmitting = true
         defer { isSubmitting = false }
 
-        let resolvedDiagnostics: String?
-        if includeDiagnostics {
-            if let precollected = precollectedDiagnostics {
-                // Always honor the exact previewed/approved snapshot without re-collecting un-previewed data.
-                resolvedDiagnostics = Self.sanitizeDiagnostics(precollected)
-            } else {
-                resolvedDiagnostics = await collectDiagnostics()
-            }
-        } else {
-            resolvedDiagnostics = nil
-        }
-
-        let finalContent = Self.composeReportContent(content, diagnostics: resolvedDiagnostics)
+        let finalContent = try await prepareReportContent(
+            title: title, content: content, includeDiagnostics: includeDiagnostics,
+            precollectedDiagnostics: precollectedDiagnostics
+        )
 
         do {
             let created: GlinkCreatedRequest
@@ -1212,10 +1251,23 @@ public final class GlinkStore {
 
     // MARK: - External URL Helper
 
+    public func openClaimLink(_ link: GlinkClaimLink) async throws {
+        try configuration.validateClaimURL(link.claimUrl)
+        await openValidatedURL(link.claimUrl)
+    }
+
     public func openExternalURL(_ url: URL) async {
+        if configuration.isIntake, url.path().hasPrefix("/claim/") {
+            do { try configuration.validateClaimURL(url) }
+            catch { return }
+        }
         guard let safeURL = try? GlinkValidator.validateSafeRemoteURL(url.absoluteString) else {
             return
         }
+        await openValidatedURL(safeURL)
+    }
+
+    private func openValidatedURL(_ safeURL: URL) async {
         if let customOpener = configuration.openExternalURL {
             await customOpener(safeURL)
             return
@@ -1229,15 +1281,44 @@ public final class GlinkStore {
 }
 
 extension GlinkStore {
+    // Intake accepts one "since" per request. Share a poll until the checkpoints diverge.
+    private func refreshIntakeStatus(scope: String) async throws -> GlinkStatus {
+        let defaults = UserDefaults.standard
+        let legacy = defaults.string(forKey: scope + "/since")
+        let newsKey = scope + "/newsSince"
+        let repliesKey = scope + "/repliesSince"
+        let newsStart = defaults.string(forKey: newsKey) ?? legacy
+        let repliesStart = defaults.string(forKey: repliesKey) ?? legacy
+        let news = try await client.getIntakeStatus(since: newsStart)
+        let replies = newsStart == repliesStart ? news : try await client.getIntakeStatus(since: repliesStart)
+        try Task.checkCancellation()
+
+        newsCheckedAt = news.checkedAt
+        repliesCheckedAt = replies.checkedAt
+        if defaults.string(forKey: newsKey) == nil { defaults.set(newsStart ?? news.checkedAt, forKey: newsKey) }
+        if defaults.string(forKey: repliesKey) == nil { defaults.set(repliesStart ?? replies.checkedAt, forKey: repliesKey) }
+        var result = news.status
+        result.unreadRequests = replies.unreadReplies ?? 0
+        result.totalUnread = result.unreadChangelogs + result.unreadRequests
+        return result
+    }
+
+    private func markRepliesSeen() {
+        guard let settings = configuration.intakeSettings, let repliesCheckedAt else { return }
+        UserDefaults.standard.set(repliesCheckedAt, forKey: settings.scope + "/repliesSince")
+        status?.unreadRequests = 0
+        let remaining = unreadChangelogs
+        status?.totalUnread = remaining
+    }
+
     private func fetchReports(cursor: String?) async throws {
-        guard let settings = configuration.intakeSettings else { return }
+        guard configuration.isIntake else { return }
         let filter = reportsFilter
         let page = try await client.getReports(cursor: cursor)
         guard filter == reportsFilter else { return }
-        let since = UserDefaults.standard.string(forKey: settings.scope + "/since").flatMap(GlinkJSONCoding.parseISO8601)
         let items = page.reports.filter { filter == .all || $0.closed == (filter == .closed) }
         if cursor == nil { requests = [] }
-        requests += items.map { $0.listItem(since: since) }
+        requests += items.map { $0.listItem(since: repliesSince) }
         nextReportsCursor = page.nextCursor
         errorMessage = nil
     }
@@ -1269,7 +1350,10 @@ extension GlinkStore {
             } else {
                 UserDefaults.standard.set(current, forKey: key)
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }

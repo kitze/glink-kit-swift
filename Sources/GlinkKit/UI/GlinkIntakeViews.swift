@@ -20,6 +20,7 @@ final class GlinkDraftFiles {
         let mimeType: String
         var data: Data?
         var imageId: String?
+        var uploadedAt: ContinuousClock.Instant?
     }
     var files: [File] = []
 
@@ -44,12 +45,23 @@ final class GlinkDraftFiles {
     func send(store: GlinkStore) async throws -> [String] {
         for file in files {
             guard let data = file.data else { continue }
+            if file.imageId != nil, let uploadedAt = file.uploadedAt,
+               uploadedAt.duration(to: .now) < .seconds(7200) { continue }
             let uploaded = try await store.client.uploadIntakeAttachment(data)
             guard let index = files.firstIndex(where: { $0.id == file.id }) else { continue }
             files[index].imageId = uploaded.id
-            files[index].data = nil
+            files[index].uploadedAt = .now
         }
         return files.compactMap(\.imageId)
+    }
+
+    /// Keep the local bytes until success so a retry can replace expired pending files.
+    func invalidateMissingUploads(after error: Error) {
+        guard let apiError = error as? GlinkAPIError, [404, 410].contains(apiError.status) else { return }
+        for index in files.indices where files[index].data != nil {
+            files[index].imageId = nil
+            files[index].uploadedAt = nil
+        }
     }
 }
 
@@ -117,15 +129,12 @@ struct GlinkClaimButton: View {
                     defer { busy = false }
                     do {
                         let current: GlinkClaimLink
-                        if let link, link.claimExpiresAt > Date() {
+                        if let link, !link.needsRefresh {
                             current = link
                         } else {
                             current = try await store.client.claimLink(for: reportID)
                         }
-                        guard current.claimExpiresAt > Date() else {
-                            throw GlinkAPIError(status: 410, message: "Claim link expired.")
-                        }
-                        await store.openExternalURL(current.claimUrl)
+                        try await store.openClaimLink(current)
                     } catch { self.error = error.localizedDescription }
                 }
             } label: {
@@ -134,6 +143,22 @@ struct GlinkClaimButton: View {
             .buttonStyle(.bordered)
             .disabled(busy)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
+    }
+}
+
+enum GlinkAttachmentSource: Equatable {
+    case privateFile
+    case remote(URL)
+    case unavailable
+
+    init(_ attachment: GlinkAttachment, configuration: GlinkConfiguration) {
+        if configuration.isIntake && attachment.requiresAuth == true {
+            self = .privateFile
+        } else if let url = try? GlinkValidator.validateSafeRemoteURL(attachment.url) {
+            self = .remote(url)
+        } else {
+            self = .unavailable
         }
     }
 }

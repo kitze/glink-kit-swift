@@ -177,7 +177,9 @@ public struct GlinkReportSheet: View {
                                 .textInputAutocapitalization(.never)
                                 #endif
                             if !reporterEmail.isEmpty {
-                                Text("Check the address. Anyone with inbox access can claim this report.")
+                                Text(GlinkValidator.reporterEmail(reporterEmail) == nil
+                                     ? "Check the address. The report will be sent without email."
+                                     : "Anyone with inbox access can claim this report.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -598,7 +600,9 @@ public struct GlinkReportSheet: View {
                 localError = "Couldn’t load the image."
                 return
             }
-            let image = try await GlinkReportImage.prepare(data)
+            let limit = store.configuration.isIntake
+                ? GlinkUploadConstraints.maxIntakeBytes : GlinkUploadConstraints.maxImageBytes
+            let image = try await GlinkReportImage.prepare(data, maxBytes: limit)
             await uploadRawData(data: image.data, fileName: image.fileName, mimeType: image.mimeType)
         } catch {
             localError = error.localizedDescription
@@ -662,15 +666,17 @@ public struct GlinkReportSheet: View {
 
         localError = nil
         do {
+            let content = try await store.prepareReportContent(
+                title: trimmedTitle, content: trimmedDetails, includeDiagnostics: includeDiagnostics,
+                precollectedDiagnostics: precollectedSnapshot
+            )
             let created = try await store.submitReport(
                 title: trimmedTitle,
-                content: trimmedDetails,
+                content: content,
                 categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
                 imageIds: try await draft.send(store: store),
                 meta: metadataProvider?(),
                 emailProof: emailProof,
-                includeDiagnostics: includeDiagnostics,
-                precollectedDiagnostics: precollectedSnapshot,
                 reporterEmail: reporterEmail
             )
             title = ""
@@ -683,6 +689,7 @@ public struct GlinkReportSheet: View {
             onSubmitted?(created)
             if !store.configuration.isIntake { dismiss() }
         } catch {
+            draft.invalidateMissingUploads(after: error)
             localError = error.localizedDescription
         }
     }

@@ -64,15 +64,26 @@ public struct GlinkIntakeStatus: Decodable, Sendable {
 public struct GlinkClaimLink: Decodable, Sendable {
     public let claimUrl: URL
     public let claimExpiresAt: Date
+    // Absolute expiry is server time. Measure the one-hour lifetime locally.
+    private let receivedAt = ContinuousClock.now
+    private enum CodingKeys: String, CodingKey { case claimUrl, claimExpiresAt }
+
+    public var needsRefresh: Bool {
+        receivedAt.duration(to: .now) >= .seconds(3600)
+    }
 }
 
 public struct GlinkSubmission: Decodable, Sendable {
     public let report: GlinkReport
-    public let claimUrl: URL
-    public let claimExpiresAt: Date
+    public let link: GlinkClaimLink
+    public var claimUrl: URL { link.claimUrl }
+    public var claimExpiresAt: Date { link.claimExpiresAt }
 
-    public var link: GlinkClaimLink {
-        GlinkClaimLink(claimUrl: claimUrl, claimExpiresAt: claimExpiresAt)
+    private enum CodingKeys: String, CodingKey { case report }
+
+    public init(from decoder: Decoder) throws {
+        report = try decoder.container(keyedBy: CodingKeys.self).decode(GlinkReport.self, forKey: .report)
+        link = try GlinkClaimLink(from: decoder)
     }
 }
 
@@ -140,7 +151,7 @@ public struct GlinkReportComment: Decodable, Sendable, Identifiable {
         return GlinkComment(
             id: id, text: text, createdAt: createdAt,
             author: GlinkCommentAuthor(kind: kind, name: author.name, avatarUrl: author.avatarUrl),
-            images: attachments
+            images: attachments, mine: mine
         )
     }
 }

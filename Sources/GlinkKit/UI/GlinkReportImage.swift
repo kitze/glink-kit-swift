@@ -9,7 +9,7 @@ struct GlinkReportImage: Sendable {
     let mimeType: String
 
     // Decode at the target size, apply orientation, and omit source metadata.
-    static func prepare(_ data: Data) async throws -> Self {
+    static func prepare(_ data: Data, maxBytes: Int = GlinkUploadConstraints.maxImageBytes) async throws -> Self {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -22,14 +22,16 @@ struct GlinkReportImage: Sendable {
 
         // Preserve screenshot text losslessly when possible. Convert camera formats to JPEG.
         let isPNG = CGImageSourceGetType(source) as String? == UTType.png.identifier
-        for type in isPNG ? [UTType.png, .jpeg] : [.jpeg] {
+        var encodings: [(UTType, Double)] = [(.jpeg, 0.85), (.jpeg, 0.7), (.jpeg, 0.5)]
+        if isPNG { encodings.insert((.png, 1), at: 0) }
+        for (type, quality) in encodings {
             let buffer = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(buffer, type.identifier as CFString, 1, nil)
             else { continue }
-            let properties = [kCGImageDestinationLossyCompressionQuality: 0.85]
+            let properties = [kCGImageDestinationLossyCompressionQuality: quality]
             CGImageDestinationAddImage(destination, image, properties as CFDictionary)
             guard CGImageDestinationFinalize(destination), buffer.length > 0,
-                  buffer.length <= GlinkUploadConstraints.maxImageBytes else { continue }
+                  buffer.length <= maxBytes else { continue }
             let name = "screenshot-\(UUID().uuidString)"
             return Self(
                 data: buffer as Data,
@@ -37,6 +39,6 @@ struct GlinkReportImage: Sendable {
                 mimeType: type == .png ? "image/png" : "image/jpeg"
             )
         }
-        throw GlinkAPIError(status: 400, message: "Couldn’t prepare this image within the 10 MiB limit.")
+        throw GlinkAPIError(status: 400, message: "Couldn’t prepare this image within the size limit.")
     }
 }

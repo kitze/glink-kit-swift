@@ -71,17 +71,13 @@ public struct GlinkNotificationsPopover: View {
         .sheet(isPresented: $isClaimSheetPresented) {
             GlinkClaimSheet(store: store)
         }
-        .task {
+        .task(id: selectedTab) {
             if store.status == nil || store.configuration.isIntake {
                 _ = await store.refreshStatus()
             }
-            if !store.needsDesktopAuth {
+            if !Task.isCancelled && !store.needsDesktopAuth {
                 await loadActiveTab(forceSeen: true)
             }
-        }
-        .onChange(of: selectedTab) { _, _ in
-            guard !store.needsDesktopAuth else { return }
-            Task { await loadActiveTab(forceSeen: true) }
         }
     }
 
@@ -328,7 +324,7 @@ public struct GlinkNotificationsPopover: View {
                 ForEach(GlinkRequestStatusFilter.allCases, id: \.self) { filter in
                     Button(filter.rawValue.capitalized) {
                         requestFilter = filter
-                        Task { _ = await store.loadRequests(status: filter) }
+                        Task { _ = await store.loadRequests(status: filter, startingVisit: false) }
                     }
                     .buttonStyle(.bordered)
                     .tint(requestFilter == filter ? .primary : .secondary)
@@ -538,7 +534,7 @@ public struct GlinkNotificationsPopover: View {
             }
             _ = await store.loadChangelogs()
             guard !Task.isCancelled, selectedTab == .whatsNew else { return }
-            if forceSeen && !didMarkChangelogsSeen && store.errorMessage == nil {
+            if forceSeen && (!didMarkChangelogsSeen || store.configuration.isIntake) && store.errorMessage == nil {
                 didMarkChangelogsSeen = true
                 // Seen ONLY: never auto-marks changelogs read!
                 await store.markChangelogsSeen()
@@ -700,7 +696,7 @@ public struct GlinkThreadView: View {
                     ForEach(thread.comments) { comment in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
-                                Text(authorDisplayName(comment.author))
+                                Text(Self.authorDisplayName(comment))
                                     .font(.caption.weight(.semibold))
                                 if comment.author.kind == .owner {
                                     GlinkPill(text: "Team", tint: .secondary)
@@ -810,14 +806,16 @@ public struct GlinkThreadView: View {
         }
     }
 
-    private func authorDisplayName(_ author: GlinkCommentAuthor) -> String {
+    nonisolated static func authorDisplayName(_ comment: GlinkComment) -> String {
+        if comment.mine == true { return "You" }
+        let author = comment.author
         if let name = author.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
         switch author.kind {
         case .owner: return "Owner"
         case .user: return "User"
-        case .guest: return "You"
+        case .guest: return "Guest"
         }
     }
 
@@ -825,9 +823,10 @@ public struct GlinkThreadView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(attachments) { attachment in
-                    if store.configuration.isIntake || attachment.requiresAuth == true {
+                    switch GlinkAttachmentSource(attachment, configuration: store.configuration) {
+                    case .privateFile:
                         GlinkPrivateAttachment(store: store, attachment: attachment)
-                    } else if let url = URL(string: attachment.url), GlinkUploadConstraints.isImageMIME(attachment.mimeType) {
+                    case .remote(let url) where GlinkUploadConstraints.isImageMIME(attachment.mimeType):
                         Button {
                             Task { await store.openExternalURL(url) }
                         } label: {
@@ -848,7 +847,7 @@ public struct GlinkThreadView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
                         .buttonStyle(.plain)
-                    } else if let url = URL(string: attachment.url) {
+                    case .remote(let url):
                         Button {
                             Task { await store.openExternalURL(url) }
                         } label: {
@@ -859,6 +858,8 @@ public struct GlinkThreadView: View {
                                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                         }
                         .buttonStyle(.plain)
+                    case .unavailable:
+                        Text("Attachment unavailable").font(.caption)
                     }
                 }
             }
@@ -900,6 +901,7 @@ public struct GlinkThreadView: View {
             draft.files = []
             uploadError = nil
         } catch {
+            draft.invalidateMissingUploads(after: error)
             uploadError = error.localizedDescription
         }
     }

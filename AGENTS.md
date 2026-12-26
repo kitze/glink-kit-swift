@@ -12,7 +12,7 @@ Reusable native Apple Swift 6 / SwiftUI package (`macOS 14+`, `iOS 17+`, `swift-
 
 1. **Zero external Swift dependencies** — Apple system frameworks only (`Foundation`, `Security`, `SwiftUI`, `UniformTypeIdentifiers`).
 2. **Swift 6 strict concurrency** — keep `.swiftLanguageMode(.v6)` clean with zero warnings or errors.
-3. **Never embed Glink API keys** — talk only to host BFF endpoints (`/api/glink/*`).
+3. **Never embed private Glink API keys.** Host BFF mode uses `/api/glink/*`. Intake v1 uses `/api/intake/v1/*` with a public Intake key and a Keychain reporter token for private access.
 4. **Never follow 3xx redirects** — `GlinkNoRedirectDelegate` blocks automatic redirects on both BFF and upload sessions.
 5. **Presigned PUT isolation** — never send `Authorization`, `X-ReleaseFlow-*`, `X-Requested-With`, or cookies to presigned `uploadUrl` targets.
 6. **Seen vs. Manual Read** — viewing changelogs or opening threads marks `seen` only; never auto-mark `read`.

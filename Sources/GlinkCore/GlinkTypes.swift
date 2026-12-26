@@ -599,19 +599,22 @@ public struct GlinkComment: Codable, Sendable, Identifiable, Equatable {
     public let createdAt: Date
     public let author: GlinkCommentAuthor
     public let images: [GlinkAttachment]
+    public let mine: Bool?
 
     public init(
         id: String,
         text: String,
         createdAt: Date,
         author: GlinkCommentAuthor,
-        images: [GlinkAttachment] = []
+        images: [GlinkAttachment] = [],
+        mine: Bool? = nil
     ) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
         self.author = author
         self.images = images
+        self.mine = mine
     }
 
     public init(from decoder: Decoder) throws {
@@ -620,6 +623,7 @@ public struct GlinkComment: Codable, Sendable, Identifiable, Equatable {
         self.text = try container.decode(String.self, forKey: .text)
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.author = try container.decode(GlinkCommentAuthor.self, forKey: .author)
+        self.mine = try container.decodeIfPresent(Bool.self, forKey: .mine)
         self.images = try container.decodeIfPresent([GlinkAttachment].self, forKey: .images) ?? []
     }
 }
