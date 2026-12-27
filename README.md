@@ -168,7 +168,7 @@
 <br>
 <!-- readme-sync:header:end -->
 
-# GlinkKit 0.3.3
+# GlinkKit 0.4.0
 
 Native Swift 6 reporting and What's New for macOS 14+ and iOS 17+. Zero third-party dependencies.
 
@@ -215,14 +215,14 @@ Losing the reporter token loses access to this install's private reports.
   Check the address because anyone with inbox access can claim that report.
 - Reports are private by default. Each file and report gets a fresh CryptoKit
   SHA-256 proof in a background task. The sheet waits until Send to upload.
-- Attach up to five files per report or reply, 5 MiB each. Use PNG, JPEG, GIF,
-  WebP, AVIF, MP4 or WebM. Private downloads use both Intake headers on the
+- Attach up to five files per report or reply. Intake accepts images up to
+  10 MiB and videos up to 25 MiB. Private downloads use both Intake headers on the
   configured origin. No credentials go to attachment URLs supplied by a response.
 - Open the single-use claim link in the browser within one hour. My Reports
   supports replies and a fresh link for an unclaimed report. Treat claim URLs
   and reporter tokens as secrets. Never log them.
 
-For custom UI use `store.client` with `uploadIntakeAttachment(_:)`,
+For custom UI use `store.client` with `uploadIntakeAttachment(_:mimeType:)`,
 `submitReport`, `getReports(cursor:limit:)`, `getReport(id:)`, `reply`,
 `attachmentData(id:)` and `claimLink(for:)`. The submission includes the
 report, claim URL and expiry. Use the returned cursor to fetch older reports.
@@ -292,6 +292,44 @@ struct ToolbarView: View {
 ```
 
 The report sheet starts with diagnostics off. With a diagnostics provider, set `includeDiagnosticsByDefault: true` on the configuration to start with the toggle on. Pass `true` or `false` to the bell, popover, or sheet to override that default. Users can change the toggle before submitting.
+
+## My Reports in Settings
+
+Embed the inbox with the same store as the notification bell.
+
+```swift
+GlinkMyReportsView(
+    store: glinkStore,
+    initialCategoryName: "Bug",
+    includeDiagnosticsByDefault: false,
+    metadataProvider: { ["screen": .string("Settings")] },
+    showHeader: true
+)
+```
+
+Only `store` is required. Set `showHeader: false` if Settings supplies its own
+heading and actions. Intake uses the install's Keychain reporter token. External
+mode uses the host session and shows inline sign-in when required. Filter by
+All, Open or Closed, load older reports, or open a thread to reply, attach
+media or claim an unclaimed Intake report. Submitting or replying refreshes
+the list.
+
+## Report media
+
+The Title field takes focus as soon as the form appears, including after
+inline sign-in. Drop images or videos anywhere in the report window, paste
+from the clipboard, or choose files or iOS Photos. Replies use the same local
+media preparation for attachments.
+
+- Images up to 50 MiB are resized to at most 3072 pixels on the long side
+  and encoded within 10 MiB. Re-encoding applies orientation and removes
+  source EXIF and GPS metadata. PNG stays lossless when it fits. Animated GIFs
+  within budget pass through unchanged, including any embedded metadata.
+- Videos up to 250 MiB, including QuickTime screen recordings, are converted
+  to H.264 MP4 within 25 MiB for Intake or 100 MiB for External. WebM passes
+  through unchanged and must already fit. Trim videos that cannot fit.
+- Custom clients should supply the final MIME type when uploading videos.
+  The original `uploadIntakeAttachment(_:)` uses the 10 MiB image limit.
 
 ## Opening Report Sheet Directly (Spotlight / Menu Bar)
 

@@ -3,7 +3,27 @@ import Foundation
 // MARK: - Upload & URL Validation Constants
 
 public enum GlinkUploadConstraints {
-    public static let maxIntakeBytes = 5 * 1024 * 1024
+    public static let maxIntakeImageBytes = 10 * 1024 * 1024
+    public static let maxIntakeVideoBytes = 25 * 1024 * 1024
+    public static let maxIntakeBytes = maxIntakeImageBytes
+    public static let maxRawImageInputBytes = 50 * 1024 * 1024
+    public static let maxRawVideoInputBytes = 250 * 1024 * 1024
+
+    public static func maxIntakeBytes(for mimeType: String) -> Int {
+        isVideoMIME(mimeType) ? maxIntakeVideoBytes : maxIntakeImageBytes
+    }
+
+    package static func validateIntake(mimeType: String, byteCount: Int) throws -> String {
+        let limit = maxIntakeBytes(for: mimeType)
+        guard byteCount > 0, byteCount <= limit else {
+            throw GlinkAPIError(status: 413, message: "Choose a nonempty file up to \(limit / 1024 / 1024) MiB.")
+        }
+        let type = try validate(mimeType: mimeType, byteCount: byteCount)
+        guard type != "video/quicktime" else {
+            throw GlinkAPIError(status: 415, message: "Choose an MP4 or WebM video.")
+        }
+        return type
+    }
 
     public static let allowedImageMIMETypes: Set<String> = [
         "image/png",
@@ -420,10 +440,7 @@ public actor GlinkClient {
         let effectiveName = trimmedName.isEmpty ? "upload-\(Int(Date().timeIntervalSince1970))" : trimmedName
 
         if configuration.isIntake {
-            guard normalizedMIME != "video/quicktime" else {
-                throw GlinkAPIError(status: 415, message: "Choose an MP4 or WebM video.")
-            }
-            let file = try await uploadIntakeAttachment(data)
+            let file = try await uploadIntakeAttachment(data, mimeType: normalizedMIME)
             return GlinkUploadedAttachment(
                 imageId: file.id, publicUrl: file.url, fileName: effectiveName,
                 mimeType: file.mimeType, fileSize: data.count

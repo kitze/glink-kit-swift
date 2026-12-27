@@ -102,8 +102,17 @@ extension GlinkClient {
 
     public func uploadIntakeAttachment(_ data: Data) async throws -> GlinkAttachment {
         guard !data.isEmpty, data.count <= GlinkUploadConstraints.maxIntakeBytes else {
-            throw GlinkAPIError(status: 413, message: "Choose a nonempty file up to 5 MiB.")
+            throw GlinkAPIError(status: 413, message: "Choose a nonempty file up to 10 MiB or specify a video MIME type.")
         }
+        return try await sendIntakeAttachment(data)
+    }
+
+    public func uploadIntakeAttachment(_ data: Data, mimeType: String) async throws -> GlinkAttachment {
+        _ = try GlinkUploadConstraints.validateIntake(mimeType: mimeType, byteCount: data.count)
+        return try await sendIntakeAttachment(data)
+    }
+
+    private func sendIntakeAttachment(_ data: Data) async throws -> GlinkAttachment {
         struct Response: Decodable { let attachment: GlinkAttachment }
         let response: Response = try await intakeJSON(
             "attachments", method: "POST", body: data, uploadProof: proof()

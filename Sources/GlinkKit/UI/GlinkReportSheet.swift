@@ -21,6 +21,8 @@ public struct GlinkReportSheet: View {
     private let onSubmitted: ((GlinkCreatedRequest) -> Void)?
 
     @State private var selectedCategoryId: String = ""
+    @FocusState private var isTitleFocused: Bool
+    @State private var isOptimizing = false
     @State private var title: String = ""
     @State private var details: String = ""
     @State private var draft = GlinkDraftFiles()
@@ -77,6 +79,10 @@ public struct GlinkReportSheet: View {
             title: title,
             details: details
         )
+    }
+
+    nonisolated static func shouldAutoFocusTitle(needsDesktopAuth: Bool, submitted: Bool) -> Bool {
+        !needsDesktopAuth && !submitted
     }
 
     nonisolated static func canSubmit(
@@ -152,6 +158,7 @@ public struct GlinkReportSheet: View {
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                             TextField("Short summary", text: $title)
+                                .focused($isTitleFocused)
                                 .textFieldStyle(.roundedBorder)
                                 .disabled(store.isSubmitting)
                         }
@@ -244,6 +251,23 @@ public struct GlinkReportSheet: View {
         #else
         .frame(minWidth: 320, minHeight: 420)
         #endif
+        .contentShape(Rectangle())
+        .overlay {
+            if isDropTargeted && !store.needsDesktopAuth && !isUploading && !store.isSubmitting {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(.primary.opacity(0.65), style: StrokeStyle(lineWidth: 2, dash: [7]))
+                        .padding(10)
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo.on.rectangle.angled").font(.largeTitle)
+                        Text("Drop images or videos to attach").font(.headline)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: GlinkUIHelpers.allowedUploadContentTypes, isTargeted: $isDropTargeted, perform: handleDrop)
         .interactiveDismissDisabled(store.isSubmitting || isUploading)
         .fileImporter(
             isPresented: $isFileImporterPresented,
@@ -266,7 +290,13 @@ public struct GlinkReportSheet: View {
             syncDefaultCategory()
         }
         .onChange(of: store.status?.reportingEmail) { _, _ in verification = nil }
-        .onChange(of: store.needsDesktopAuth) { _, _ in verification = nil }
+        .onAppear {
+            isTitleFocused = Self.shouldAutoFocusTitle(needsDesktopAuth: store.needsDesktopAuth, submitted: submitted != nil)
+        }
+        .onChange(of: store.needsDesktopAuth) { _, needsAuth in
+            verification = nil
+            isTitleFocused = Self.shouldAutoFocusTitle(needsDesktopAuth: needsAuth, submitted: submitted != nil)
+        }
         .onChange(of: store.status?.categories) { _, _ in
             syncDefaultCategory()
         }
@@ -322,58 +352,43 @@ public struct GlinkReportSheet: View {
                 .controlSize(.small)
                 .disabled(isUploading || store.isSubmitting)
 
-                #if canImport(AppKit)
                 Button {
+                    localError = nil
                     pasteFromClipboard()
                 } label: {
-                    Label("Paste Image", systemImage: "doc.on.clipboard")
+                    Label("Paste", systemImage: "doc.on.clipboard")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isUploading || store.isSubmitting)
-                #endif
-
-                if isUploading {
-                    ProgressView()
-                        .controlSize(.small)
-                }
 
                 Spacer()
-
-                Text(store.configuration.isIntake ? "5 files, 5 MiB each" : "Drop images or videos")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if isUploading {
+                    ProgressView().controlSize(.small)
+                    Text(isOptimizing ? "Optimizing media..." : "Uploading...")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Drop images or videos anywhere")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
 
             #if canImport(PhotosUI) && !os(macOS)
-            PhotosPicker(selection: $selectedPhoto, matching: .images) {
+            PhotosPicker(selection: $selectedPhoto, matching: .any(of: [.images, .videos])) {
                 Label("Choose from Photos", systemImage: "photo.on.rectangle")
             }
             .onChange(of: selectedPhoto) { _, item in
                 guard let item else { return }
                 selectedPhoto = nil
+                localError = nil
                 Task {
-                    await uploadImage { try await item.loadTransferable(type: Data.self) }
-                }
-            }
-            .disabled(isUploading || store.isSubmitting)
-            #endif
-            #if canImport(UIKit)
-            Button {
-                Task {
-                    await uploadImage {
-                        let pasteboard = UIPasteboard.general
-                        if let png = pasteboard.data(forPasteboardType: UTType.png.identifier) {
-                            return png
+                    await attach {
+                        guard let copy = try await item.loadTransferable(type: GlinkMediaCopy.self) else {
+                            throw GlinkAPIError(status: 400, message: "Couldn’t load the selected media.")
                         }
-                        guard let image = pasteboard.image else {
-                            throw GlinkAPIError(status: 400, message: "No image found on the clipboard.")
-                        }
-                        return image.pngData()
+                        return try await copy.prepare(intake: store.configuration.isIntake)
                     }
                 }
-            } label: {
-                Label("Paste Screenshot", systemImage: "doc.on.clipboard")
             }
             .disabled(isUploading || store.isSubmitting)
             #endif
@@ -409,13 +424,10 @@ public struct GlinkReportSheet: View {
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(
-                    isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.25),
+                    Color.secondary.opacity(0.25),
                     style: StrokeStyle(lineWidth: 1, dash: [4])
                 )
         )
-        .onDrop(of: [.fileURL, .png, .jpeg, .gif, .movie], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers: providers)
-        }
     }
 
     private var diagnosticsSection: some View {
@@ -549,111 +561,108 @@ public struct GlinkReportSheet: View {
         Self.preferredCategoryID(matching: initialCategoryName, in: categories)
     }
 
-    #if canImport(AppKit)
     private func pasteFromClipboard() {
-        guard let item = GlinkUIHelpers.readClipboardImage() else {
-            localError = "No supported image found on clipboard."
+        #if canImport(AppKit)
+        let board = NSPasteboard.general
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            Task { await uploadURLs(urls) }
             return
         }
-        Task {
-            await uploadRawData(data: item.data, fileName: item.fileName, mimeType: item.mimeType)
+        for type in board.types ?? [] {
+            guard let mediaType = UTType(type.rawValue),
+                  mediaType.conforms(to: .image) || mediaType.conforms(to: .movie) || mediaType.conforms(to: .video),
+                  let data = board.data(forType: type) else { continue }
+            Task { await attach { try await prepare(data, type: mediaType) } }
+            return
         }
+        #elseif canImport(UIKit)
+        if handleDrop(providers: UIPasteboard.general.itemProviders) { return }
+        #endif
+        localError = "No image or video found on the clipboard."
     }
-    #endif
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        var accepted = false
-        for provider in providers {
+        guard !store.needsDesktopAuth, !store.isSubmitting, !isUploading else { return false }
+        let items = providers.compactMap { provider -> (NSItemProvider, UTType)? in
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                accepted = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let resolvedURL: URL?
-                    if let url = item as? URL {
-                        resolvedURL = url
-                    } else if let data = item as? Data {
-                        resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
-                    } else {
-                        resolvedURL = nil
-                    }
-                    guard let url = resolvedURL else { return }
-                    Task { @MainActor in
-                        await self.uploadURLs([url])
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
-                accepted = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
-                    guard let data, !data.isEmpty else { return }
-                    let name = "dropped-\(Int(Date().timeIntervalSince1970)).png"
-                    Task { @MainActor in
-                        await self.uploadRawData(data: data, fileName: name, mimeType: "image/png")
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.jpeg.identifier) {
-                accepted = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.jpeg.identifier) { data, _ in
-                    guard let data, !data.isEmpty else { return }
-                    let name = "dropped-\(Int(Date().timeIntervalSince1970)).jpg"
-                    Task { @MainActor in
-                        await self.uploadRawData(data: data, fileName: name, mimeType: "image/jpeg")
-                    }
-                }
+                return (provider, .fileURL)
+            }
+            guard let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: {
+                $0.conforms(to: .image) || $0.conforms(to: .audiovisualContent)
+            }) else { return nil }
+            return (provider, type)
+        }
+        guard !items.isEmpty else { return false }
+        Task {
+            localError = nil
+            for (provider, type) in items {
+                await attach { try await load(provider, type: type) }
             }
         }
-        return accepted
+        return true
     }
 
-    #if canImport(UIKit) || (canImport(PhotosUI) && !os(macOS))
-    private func uploadImage(load: () async throws -> Data?) async {
-        pendingUploads += 1
-        defer { pendingUploads -= 1 }
-        localError = nil
-        do {
-            guard let data = try await load() else {
-                localError = "Couldn’t load the image."
-                return
+    private func load(_ provider: NSItemProvider, type: UTType) async throws -> GlinkPreparedMedia {
+        let intake = store.configuration.isIntake
+        if type == .fileURL {
+            let url: URL = try await withCheckedThrowingContinuation { continuation in
+                provider.loadItem(forTypeIdentifier: type.identifier, options: nil) { item, error in
+                    let url = item as? URL ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                    if let url, url.isFileURL {
+                        continuation.resume(returning: url)
+                    } else {
+                        continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                    }
+                }
             }
-            let limit = store.configuration.isIntake
-                ? GlinkUploadConstraints.maxIntakeBytes : GlinkUploadConstraints.maxImageBytes
-            let image = try await GlinkReportImage.prepare(data, maxBytes: limit)
-            await uploadRawData(data: image.data, fileName: image.fileName, mimeType: image.mimeType)
-        } catch {
-            localError = error.localizedDescription
+            return try await GlinkPreparedMedia.prepare(fileURL: url, intake: intake)
         }
+        if type.conforms(to: .audiovisualContent) {
+            let copy: GlinkMediaCopy? = try await withCheckedThrowingContinuation { continuation in
+                provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
+                    continuation.resume(with: Result { try url.map { try GlinkMediaCopy(copying: $0, type: type) } })
+                }
+            }
+            if let copy { return try await copy.prepare(intake: intake) }
+        }
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+                if let data { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown)) }
+            }
+        }
+        return try await prepare(data, type: type)
     }
-    #endif
+
+    private func prepare(_ data: Data, type: UTType) async throws -> GlinkPreparedMedia {
+        if type.conforms(to: .image) {
+            return try await GlinkReportImage.prepare(data)
+        }
+        let limit = store.configuration.isIntake
+            ? GlinkUploadConstraints.maxIntakeVideoBytes : GlinkUploadConstraints.maxVideoBytes
+        return try await GlinkReportVideo.prepare(
+            data, mimeType: type.preferredMIMEType ?? "video/quicktime", maxBytes: limit
+        )
+    }
 
     private func uploadURLs(_ urls: [URL]) async {
-        pendingUploads += 1
         localError = nil
-        defer { pendingUploads -= 1 }
-
         for url in urls {
-            do {
-                let file = try GlinkUIHelpers.readSecurityScopedFile(url)
-                try await draft.add(
-                    store: store, data: file.data,
-                    fileName: file.fileName,
-                    mimeType: file.mimeType,
-                    emailProof: emailProof
-                )
-            } catch {
-                localError = error.localizedDescription
-            }
+            await attach { try await GlinkPreparedMedia.prepare(fileURL: url, intake: store.configuration.isIntake) }
         }
     }
 
-    private func uploadRawData(data: Data, fileName: String, mimeType: String) async {
+    private func attach(_ prepare: () async throws -> GlinkPreparedMedia) async {
         pendingUploads += 1
-        localError = nil
         defer { pendingUploads -= 1 }
-
         do {
+            isOptimizing = true
+            defer { isOptimizing = false }
+            let file = try await prepare()
+            isOptimizing = false
             try await draft.add(
-                store: store, data: data,
-                fileName: fileName,
-                mimeType: mimeType,
-                emailProof: emailProof
+                store: store, data: file.data, fileName: file.fileName, mimeType: file.mimeType, emailProof: emailProof
             )
         } catch {
             localError = error.localizedDescription

@@ -10,7 +10,10 @@ import AppKit
 
 enum GlinkUIHelpers {
     static var allowedUploadContentTypes: [UTType] {
-        var types: [UTType] = [.png, .jpeg, .gif, .webP, .mpeg4Movie, .quickTimeMovie]
+        var types: [UTType] = [
+            .fileURL, .image, .png, .jpeg, .gif, .webP, .heic, .tiff, .bmp,
+            .movie, .video, .mpeg4Movie, .quickTimeMovie, .audiovisualContent,
+        ]
         if let avif = UTType(mimeType: "image/avif") {
             types.append(avif)
         }
@@ -39,48 +42,6 @@ enum GlinkUIHelpers {
             return "application/octet-stream"
         }
     }
-
-    static func readSecurityScopedFile(_ url: URL) throws -> (data: Data, fileName: String, mimeType: String) {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-        let data = try Data(contentsOf: url)
-        let name = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
-        return (data, name, mimeType(for: url))
-    }
-
-    #if canImport(AppKit)
-    @MainActor
-    static func readClipboardImage() -> (data: Data, fileName: String, mimeType: String)? {
-        let pasteboard = NSPasteboard.general
-
-        if let pngData = pasteboard.data(forType: .png), !pngData.isEmpty {
-            return (pngData, "screenshot-\(Int(Date().timeIntervalSince1970)).png", "image/png")
-        }
-
-        if let tiffData = pasteboard.data(forType: .tiff),
-           let bitmap = NSBitmapImageRep(data: tiffData),
-           let pngData = bitmap.representation(using: .png, properties: [:]),
-           !pngData.isEmpty {
-            return (pngData, "screenshot-\(Int(Date().timeIntervalSince1970)).png", "image/png")
-        }
-
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           let first = urls.first {
-            let mime = mimeType(for: first)
-            if GlinkUploadConstraints.allowedMIMETypes.contains(mime),
-               let data = try? Data(contentsOf: first),
-               !data.isEmpty {
-                return (data, first.lastPathComponent, mime)
-            }
-        }
-
-        return nil
-    }
-    #endif
 
     static func color(fromHex hex: String?) -> Color? {
         guard let raw = hex?.trimmingCharacters(in: .whitespacesAndNewlines),

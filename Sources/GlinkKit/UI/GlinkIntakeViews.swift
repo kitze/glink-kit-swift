@@ -26,13 +26,10 @@ final class GlinkDraftFiles {
 
     func add(store: GlinkStore, data: Data, fileName: String, mimeType: String, emailProof: String? = nil) async throws {
         if store.configuration.isIntake {
-            guard files.count < 5, data.count <= GlinkUploadConstraints.maxIntakeBytes else {
-                throw GlinkAPIError(status: 413, message: "Attach up to 5 files of 5 MiB each.")
+            guard files.count < 5 else {
+                throw GlinkAPIError(status: 413, message: "Attach up to 5 files.")
             }
-            let type = try GlinkUploadConstraints.validate(mimeType: mimeType, byteCount: data.count)
-            guard type != "video/quicktime" else {
-                throw GlinkAPIError(status: 415, message: "Choose an MP4 or WebM video.")
-            }
+            let type = try GlinkUploadConstraints.validateIntake(mimeType: mimeType, byteCount: data.count)
             files.append(File(fileName: fileName, mimeType: type, data: data))
         } else {
             let uploaded = try await store.uploadAttachment(
@@ -47,7 +44,7 @@ final class GlinkDraftFiles {
             guard let data = file.data else { continue }
             if file.imageId != nil, let uploadedAt = file.uploadedAt,
                uploadedAt.duration(to: .now) < .seconds(7200) { continue }
-            let uploaded = try await store.client.uploadIntakeAttachment(data)
+            let uploaded = try await store.client.uploadIntakeAttachment(data, mimeType: file.mimeType)
             guard let index = files.firstIndex(where: { $0.id == file.id }) else { continue }
             files[index].imageId = uploaded.id
             files[index].uploadedAt = .now

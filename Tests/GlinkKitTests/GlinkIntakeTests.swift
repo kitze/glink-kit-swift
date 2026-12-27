@@ -127,7 +127,7 @@ final class GlinkIntakeTests: XCTestCase {
             case "/api/intake/v1/attachments":
                 XCTAssertEqual(request.header("X-Glink-Pow-Challenge"), "proof-1")
                 XCTAssertTrue(validProof(request.header("X-Glink-Pow-Nonce")))
-                XCTAssertEqual(request.body?.count, 5 * 1024 * 1024)
+                XCTAssertEqual(request.body?.count, GlinkUploadConstraints.maxIntakeImageBytes)
                 return jsonResponse(#"{"attachment":\#(attachment)}"#, status: 201)
             case "/api/intake/v1/reports":
                 let json = try request.jsonObject()
@@ -145,7 +145,7 @@ final class GlinkIntakeTests: XCTestCase {
             }
         }
         let draft = GlinkDraftFiles()
-        let limit = 5 * 1024 * 1024
+        let limit = GlinkUploadConstraints.maxIntakeImageBytes
         do {
             _ = try await store.client.uploadIntakeAttachment(Data(count: limit + 1))
             XCTFail("Oversized upload")
@@ -585,5 +585,80 @@ extension GlinkIntakeTests {
         await task.value
         XCTAssertNil(store.errorMessage)
         XCTAssertEqual(UserDefaults.standard.string(forKey: scope + "/version"), "5.0.0")
+    }
+}
+
+extension GlinkIntakeTests {
+    func testIntakeUploadBudgets() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let store = try GlinkStore(configuration: fixture.config())
+        MockHTTPStore.shared.register(hosts: [fixture.host]) { request in
+            if request.url.lastPathComponent == "challenge" { return jsonResponse(challengeResponse("proof")) }
+            XCTAssertEqual(request.url.lastPathComponent, "attachments")
+            return jsonResponse(#"{"attachment":\#(attachment)}"#, status: 201)
+        }
+        let mib = 1024 * 1024
+        XCTAssertEqual(GlinkUploadConstraints.maxRawVideoInputBytes, 250 * mib)
+        XCTAssertEqual(GlinkUploadConstraints.maxRawImageInputBytes, 50 * mib)
+        XCTAssertEqual(GlinkUploadConstraints.maxIntakeBytes, 10 * mib)
+        XCTAssertEqual(GlinkUploadConstraints.maxIntakeBytes(for: " VIDEO/WebM "), 25 * mib)
+        XCTAssertEqual(GlinkUploadConstraints.maxIntakeBytes(for: "unknown"), 10 * mib)
+        for (type, size) in [("image/png", 10 * mib), ("video/mp4", 25 * mib)] {
+            XCTAssertEqual(GlinkUploadConstraints.maxIntakeBytes(for: type), size)
+            XCTAssertEqual(try GlinkUploadConstraints.validate(mimeType: type, byteCount: size), type)
+            let data = Data(count: size)
+            let draft = GlinkDraftFiles()
+            try await draft.add(store: store, data: data, fileName: "file", mimeType: type)
+            let ids = try await draft.send(store: store)
+            XCTAssertEqual(ids, ["a"])
+            XCTAssertEqual(fixture.calls.last?.body?.count, size)
+            let uploaded = try await store.client.uploadFile(data: data, fileName: "file", mimeType: type)
+            XCTAssertEqual(uploaded.fileSize, size)
+            do {
+                _ = try await store.client.uploadFile(data: Data(count: size + 1), fileName: "file", mimeType: type)
+                XCTFail("Accepted an oversized attachment")
+            } catch is GlinkAPIError {}
+        }
+        XCTAssertEqual(fixture.calls.count, 8)
+        XCTAssertEqual(try GlinkUploadConstraints.validate(mimeType: "video/mp4", byteCount: 100 * mib), "video/mp4")
+    }
+
+    func testMyReportsStatesAndFiltering() async throws {
+        let fixture = IntakeFixture()
+        defer { fixture.close() }
+        let store = try GlinkStore(configuration: fixture.config())
+        _ = GlinkMyReportsView(store: store, initialCategoryName: "Bug", showHeader: false)
+        XCTAssertEqual(GlinkMyReportsView.listState(loading: true, empty: true, hasMore: false), .loading)
+        XCTAssertEqual(GlinkMyReportsView.listState(loading: false, empty: true, hasMore: false), .empty)
+        XCTAssertEqual(GlinkMyReportsView.listState(loading: false, empty: true, hasMore: true), .reports)
+        XCTAssertEqual(GlinkMyReportsView.listState(loading: true, empty: false, hasMore: false), .reports)
+        MockHTTPStore.shared.register(hosts: [fixture.host]) { request in
+            switch request.url.lastPathComponent {
+            case "status":
+                return jsonResponse(#"{"checkedAt":"2026-01-01T00:00:00Z","unreadCount":0,"unreadChangelogs":0,"unreadReplies":0}"#)
+            case "reports":
+                if request.url.query?.contains("cursor=next") == true {
+                    let closed = report.replacingOccurrences(of: #""closed":false"#, with: #""closed":true"#)
+                    return jsonResponse(#"{"reports":[\#(closed)]}"#)
+                }
+                return jsonResponse(#"{"reports":[\#(report)],"nextCursor":"next"}"#)
+            case "r": return jsonResponse(#"{"report":\#(report)}"#)
+            default: throw URLError(.badURL)
+            }
+        }
+        await store.loadRequests()
+        XCTAssertEqual(store.requests.count, 1)
+        await store.loadRequests(status: .closed, startingVisit: false)
+        XCTAssertTrue(store.requests.isEmpty)
+        XCTAssertNotNil(store.nextReportsCursor)
+        await store.loadMoreReports()
+        XCTAssertEqual(store.requests.first?.closed, true)
+        await store.loadRequests(status: .open, startingVisit: false)
+        XCTAssertEqual(store.requests.first?.closed, false)
+        await store.openThread(id: "r")
+        XCTAssertEqual(store.activeThread?.id, "r")
+        store.closeActiveThread()
+        XCTAssertNil(store.activeThread)
     }
 }
