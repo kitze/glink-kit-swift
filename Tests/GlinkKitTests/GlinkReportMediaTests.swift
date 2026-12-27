@@ -14,12 +14,20 @@ final class GlinkReportMediaTests: XCTestCase {
         XCTAssertFalse(focus(true, true))
     }
 
-    func testPickerAndDropTypes() {
+    func testPickerAndDropTypes() throws {
         let types: [UTType] = [
-            .fileURL, .image, .png, .jpeg, .gif, .webP, .heic, .tiff, .bmp,
-            .movie, .video, .mpeg4Movie, .quickTimeMovie, .audiovisualContent,
+            .image, .png, .jpeg, .gif, .webP, .heic, .tiff, .bmp,
+            .movie, .video, .mpeg4Movie, .quickTimeMovie, try XCTUnwrap(UTType(mimeType: "video/webm")),
         ]
-        XCTAssertTrue(Set(types).isSubset(of: GlinkUIHelpers.allowedUploadContentTypes))
+        let picker = GlinkUIHelpers.allowedPickerContentTypes
+        XCTAssertTrue(Set(types).isSubset(of: picker))
+        XCTAssertFalse(picker.contains(.fileURL))
+        XCTAssertFalse(picker.contains(.audiovisualContent))
+        for ext in ["mp3", "m4a"] {
+            let audio = try XCTUnwrap(UTType(filenameExtension: ext))
+            XCTAssertFalse(picker.contains { audio.conforms(to: $0) })
+        }
+        XCTAssertTrue(Set(types + [.fileURL, .audiovisualContent]).isSubset(of: GlinkUIHelpers.allowedDropContentTypes))
     }
 
     private func imageData(_ type: UTType, frames: Int = 1, metadata: [CFString: Any] = [:]) throws -> Data {
@@ -153,6 +161,19 @@ final class GlinkReportMediaTests: XCTestCase {
         } catch is GlinkAPIError {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: invalid.url.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testMixedCaseWebMPassthrough() async throws {
+        let data = Data([0x1A, 0x45, 0xDF, 0xA3])
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try data.write(to: url)
+        let bytes = try await GlinkReportVideo.prepare(data, mimeType: "VIDEO/WEBM", maxBytes: data.count)
+        let file = try await GlinkReportVideo.prepare(fileURL: url, mimeType: "VIDEO/WEBM", maxBytes: data.count)
+        for media in [bytes, file] {
+            XCTAssertEqual(media.data, data)
+            XCTAssertEqual(media.mimeType, "video/webm")
+        }
     }
 
     func testWebMAndRawVideoLimit() async throws {

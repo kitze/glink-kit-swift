@@ -5,6 +5,26 @@ import Foundation
 import GlinkCore
 import UniformTypeIdentifiers
 
+enum GlinkMediaInput: Sendable {
+    case file(URL)
+    case bytes(Data, UTType)
+
+    func prepare(intake: Bool) async throws -> GlinkPreparedMedia {
+        switch self {
+        case .file(let url):
+            return try await GlinkPreparedMedia.prepare(fileURL: url, intake: intake)
+        case .bytes(let data, let type):
+            if type.conforms(to: .image) {
+                return try await GlinkReportImage.prepare(data)
+            }
+            return try await GlinkReportVideo.prepare(
+                data, mimeType: type.preferredMIMEType ?? "video/quicktime",
+                maxBytes: intake ? GlinkUploadConstraints.maxIntakeVideoBytes : GlinkUploadConstraints.maxVideoBytes
+            )
+        }
+    }
+}
+
 struct GlinkPreparedMedia: Sendable {
     let data: Data
     let fileName: String

@@ -9,6 +9,9 @@ public struct GlinkThreadView: View {
     private let thread: GlinkThread
     private let onReplied: (() -> Void)?
 
+    #if os(macOS)
+    @State private var isDropTargeted = false
+    #endif
     @State private var replyText: String = ""
     @State private var draft = GlinkDraftFiles()
     @State private var isFileImporterPresented: Bool = false
@@ -199,10 +202,32 @@ public struct GlinkThreadView: View {
                     .controlSize(.small)
                     .disabled(isUploading || store.isSubmitting)
 
+                    #if os(macOS)
+                    GlinkDropForwardingTextEditor(
+                        text: $replyText,
+                        drop: GlinkAttachmentDrop(isTargeted: $isDropTargeted) { inputs in
+                            guard thread.locked != true, !isUploading, !store.isSubmitting else { return }
+                            Task { await uploadFiles(inputs) }
+                        },
+                        lineLimit: 4
+                    )
+                    .padding(.vertical, 4)
+                    .overlay(alignment: .leading) {
+                        if replyText.isEmpty {
+                            Text("Reply...").foregroundStyle(.tertiary).padding(.leading, 5).allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.25))
+                            .allowsHitTesting(false)
+                    }
+                    #else
                     TextField("Reply...", text: $replyText, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(1...4)
                         .disabled(store.isSubmitting)
+                    #endif
 
                     Button("Send") {
                         Task { await sendReply() }
@@ -221,12 +246,12 @@ public struct GlinkThreadView: View {
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,
-            allowedContentTypes: GlinkUIHelpers.allowedUploadContentTypes,
+            allowedContentTypes: GlinkUIHelpers.allowedPickerContentTypes,
             allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
-                Task { await uploadFiles(urls) }
+                Task { await uploadFiles(urls.map(GlinkMediaInput.file)) }
             case .failure(let error):
                 uploadError = error.localizedDescription
             }
@@ -293,16 +318,16 @@ public struct GlinkThreadView: View {
         }
     }
 
-    private func uploadFiles(_ urls: [URL]) async {
+    private func uploadFiles(_ inputs: [GlinkMediaInput]) async {
         isUploading = true
         uploadError = nil
         defer { isUploading = false }
 
-        for url in urls {
+        for input in inputs {
             do {
                 isOptimizing = true
                 defer { isOptimizing = false }
-                let file = try await GlinkPreparedMedia.prepare(fileURL: url, intake: store.configuration.isIntake)
+                let file = try await input.prepare(intake: store.configuration.isIntake)
                 isOptimizing = false
                 try await draft.add(
                     store: store, data: file.data,

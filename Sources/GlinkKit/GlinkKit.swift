@@ -9,10 +9,14 @@ import AppKit
 // MARK: - Internal UI Helpers
 
 enum GlinkUIHelpers {
-    static var allowedUploadContentTypes: [UTType] {
+    static var allowedDropContentTypes: [UTType] {
+        [.fileURL, .audiovisualContent] + allowedPickerContentTypes
+    }
+
+    static var allowedPickerContentTypes: [UTType] {
         var types: [UTType] = [
-            .fileURL, .image, .png, .jpeg, .gif, .webP, .heic, .tiff, .bmp,
-            .movie, .video, .mpeg4Movie, .quickTimeMovie, .audiovisualContent,
+            .image, .png, .jpeg, .gif, .webP, .heic, .tiff, .bmp,
+            .movie, .video, .mpeg4Movie, .quickTimeMovie,
         ]
         if let avif = UTType(mimeType: "image/avif") {
             types.append(avif)

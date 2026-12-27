@@ -21,7 +21,10 @@ public struct GlinkReportSheet: View {
     private let onSubmitted: ((GlinkCreatedRequest) -> Void)?
 
     @State private var selectedCategoryId: String = ""
+    #if os(iOS)
     @FocusState private var isTitleFocused: Bool
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @State private var isOptimizing = false
     @State private var title: String = ""
     @State private var details: String = ""
@@ -58,6 +61,22 @@ public struct GlinkReportSheet: View {
         self._includeDiagnostics = State(initialValue: initialIncludeDiagnostics)
         self.metadataProvider = metadataProvider
         self.onSubmitted = onSubmitted
+    }
+
+    #if os(macOS)
+    private var attachmentDrop: GlinkAttachmentDrop {
+        GlinkAttachmentDrop(isTargeted: $isDropTargeted) { inputs in
+            guard !store.needsDesktopAuth, !store.isSubmitting, !isUploading else { return }
+            Task { await upload(inputs) }
+        }
+    }
+    #endif
+
+    private var barPadding: CGFloat {
+        #if os(iOS)
+        if verticalSizeClass == .compact { return 4 }
+        #endif
+        return 12
     }
 
     private var categories: [GlinkCategory] {
@@ -129,7 +148,7 @@ public struct GlinkReportSheet: View {
                 .disabled(isUploading || store.isSubmitting)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, barPadding)
 
             Divider()
 
@@ -157,35 +176,54 @@ public struct GlinkReportSheet: View {
                             Text("Title")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
+                            #if os(macOS)
+                            GlinkDropForwardingTextField(
+                                placeholder: "Short summary", text: $title, drop: attachmentDrop,
+                                onSubmit: submitIfReady, autoFocus: Self.shouldAutoFocusTitle(
+                                    needsDesktopAuth: store.needsDesktopAuth, submitted: submitted != nil
+                                )
+                            )
+                            #else
                             TextField("Short summary", text: $title)
                                 .focused($isTitleFocused)
                                 .textFieldStyle(.roundedBorder)
                                 .disabled(store.isSubmitting)
+                            #endif
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Details")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            TextEditor(text: $details)
-                                .font(.body)
-                                .frame(minHeight: 120)
-                                .padding(4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-                                )
-                                .disabled(store.isSubmitting)
+                            Group {
+                                #if os(macOS)
+                                GlinkDropForwardingTextEditor(text: $details, drop: attachmentDrop)
+                                #else
+                                TextEditor(text: $details).font(.body)
+                                #endif
+                            }
+                            .frame(minHeight: 120)
+                            .padding(4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                            )
+                            .disabled(store.isSubmitting)
                         }
 
                         if store.configuration.isIntake {
+                            #if os(macOS)
+                            GlinkDropForwardingTextField(
+                                placeholder: "Email for replies (optional)", text: $reporterEmail,
+                                drop: attachmentDrop, onSubmit: submitIfReady, allowsAutocorrection: false
+                            )
+                            #else
                             TextField("Email for replies (optional)", text: $reporterEmail)
                                 .textFieldStyle(.roundedBorder)
                                 .autocorrectionDisabled()
-                                #if os(iOS)
                                 .keyboardType(.emailAddress)
                                 .textInputAutocapitalization(.never)
-                                #endif
+                            #endif
                             if !reporterEmail.isEmpty {
                                 Text(GlinkValidator.reporterEmail(reporterEmail) == nil
                                      ? "Check the address. The report will be sent without email."
@@ -210,6 +248,9 @@ public struct GlinkReportSheet: View {
                 .padding(16)
                 .disabled(isUploading || store.isSubmitting)
             }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
 
             Divider()
 
@@ -229,9 +270,7 @@ public struct GlinkReportSheet: View {
                 .keyboardShortcut(.cancelAction)
                 .disabled(isUploading || store.isSubmitting)
 
-                Button {
-                    Task { await submit() }
-                } label: {
+                Button(action: submitIfReady) {
                     if store.isSubmitting || isUploading {
                         ProgressView()
                             .controlSize(.small)
@@ -244,12 +283,10 @@ public struct GlinkReportSheet: View {
                 .disabled(!canSubmit)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, barPadding)
         }
         #if os(macOS)
         .frame(width: 460, height: store.hasDiagnosticsProvider ? 500 : 460)
-        #else
-        .frame(minWidth: 320, minHeight: 420)
         #endif
         .contentShape(Rectangle())
         .overlay {
@@ -267,16 +304,16 @@ public struct GlinkReportSheet: View {
                 .allowsHitTesting(false)
             }
         }
-        .onDrop(of: GlinkUIHelpers.allowedUploadContentTypes, isTargeted: $isDropTargeted, perform: handleDrop)
+        .onDrop(of: GlinkUIHelpers.allowedDropContentTypes, isTargeted: $isDropTargeted, perform: handleDrop)
         .interactiveDismissDisabled(store.isSubmitting || isUploading)
         .fileImporter(
             isPresented: $isFileImporterPresented,
-            allowedContentTypes: GlinkUIHelpers.allowedUploadContentTypes,
+            allowedContentTypes: GlinkUIHelpers.allowedPickerContentTypes,
             allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
-                Task { await uploadURLs(urls) }
+                Task { await upload(urls.map(GlinkMediaInput.file)) }
             case .failure(let error):
                 localError = error.localizedDescription
             }
@@ -290,12 +327,16 @@ public struct GlinkReportSheet: View {
             syncDefaultCategory()
         }
         .onChange(of: store.status?.reportingEmail) { _, _ in verification = nil }
+        #if !os(macOS)
         .onAppear {
             isTitleFocused = Self.shouldAutoFocusTitle(needsDesktopAuth: store.needsDesktopAuth, submitted: submitted != nil)
         }
+        #endif
         .onChange(of: store.needsDesktopAuth) { _, needsAuth in
             verification = nil
+            #if !os(macOS)
             isTitleFocused = Self.shouldAutoFocusTitle(needsDesktopAuth: needsAuth, submitted: submitted != nil)
+            #endif
         }
         .onChange(of: store.status?.categories) { _, _ in
             syncDefaultCategory()
@@ -563,17 +604,9 @@ public struct GlinkReportSheet: View {
 
     private func pasteFromClipboard() {
         #if canImport(AppKit)
-        let board = NSPasteboard.general
-        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            Task { await uploadURLs(urls) }
-            return
-        }
-        for type in board.types ?? [] {
-            guard let mediaType = UTType(type.rawValue),
-                  mediaType.conforms(to: .image) || mediaType.conforms(to: .movie) || mediaType.conforms(to: .video),
-                  let data = board.data(forType: type) else { continue }
-            Task { await attach { try await prepare(data, type: mediaType) } }
+        let inputs = GlinkAttachmentDrop.inputs(.general)
+        if !inputs.isEmpty {
+            Task { await upload(inputs) }
             return
         }
         #elseif canImport(UIKit)
@@ -632,24 +665,13 @@ public struct GlinkReportSheet: View {
                 else { continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown)) }
             }
         }
-        return try await prepare(data, type: type)
+        return try await GlinkMediaInput.bytes(data, type).prepare(intake: intake)
     }
 
-    private func prepare(_ data: Data, type: UTType) async throws -> GlinkPreparedMedia {
-        if type.conforms(to: .image) {
-            return try await GlinkReportImage.prepare(data)
-        }
-        let limit = store.configuration.isIntake
-            ? GlinkUploadConstraints.maxIntakeVideoBytes : GlinkUploadConstraints.maxVideoBytes
-        return try await GlinkReportVideo.prepare(
-            data, mimeType: type.preferredMIMEType ?? "video/quicktime", maxBytes: limit
-        )
-    }
-
-    private func uploadURLs(_ urls: [URL]) async {
+    private func upload(_ inputs: [GlinkMediaInput]) async {
         localError = nil
-        for url in urls {
-            await attach { try await GlinkPreparedMedia.prepare(fileURL: url, intake: store.configuration.isIntake) }
+        for input in inputs {
+            await attach { try await input.prepare(intake: store.configuration.isIntake) }
         }
     }
 
@@ -667,6 +689,11 @@ public struct GlinkReportSheet: View {
         } catch {
             localError = error.localizedDescription
         }
+    }
+
+    private func submitIfReady() {
+        guard canSubmit else { return }
+        Task { await submit() }
     }
 
     private func submit() async {

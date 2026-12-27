@@ -14,9 +14,9 @@ enum GlinkReportVideo {
 
     static func prepare(_ data: Data, mimeType: String, maxBytes: Int) async throws -> GlinkPreparedMedia {
         try checkSize(data.count)
-        if mimeType == "video/webm" {
+        if mimeType.lowercased() == "video/webm" {
             try checkWebMSize(data.count, maxBytes: maxBytes)
-            return GlinkPreparedMedia(data: data, fileName: "video.webm", mimeType: mimeType)
+            return GlinkPreparedMedia(data: data, fileName: "video.webm", mimeType: "video/webm")
         }
         let ext = UTType(mimeType: mimeType)?.preferredFilenameExtension ?? "mov"
         let url = temporaryURL(extension: ext)
@@ -29,7 +29,7 @@ enum GlinkReportVideo {
     static func prepare(fileURL: URL, mimeType: String, maxBytes: Int) async throws -> GlinkPreparedMedia {
         let size = try GlinkPreparedMedia.fileSize(fileURL)
         try checkSize(size)
-        if mimeType == "video/webm" || fileURL.pathExtension.lowercased() == "webm" {
+        if mimeType.lowercased() == "video/webm" || fileURL.pathExtension.lowercased() == "webm" {
             try checkWebMSize(size, maxBytes: maxBytes)
             let data = try Data(contentsOf: fileURL)
             try checkWebMSize(data.count, maxBytes: maxBytes)
