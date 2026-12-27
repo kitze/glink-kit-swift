@@ -615,16 +615,18 @@ public struct GlinkReportSheet: View {
         localError = "No image or video found on the clipboard."
     }
 
+    static func preferredDropType(for provider: NSItemProvider) -> UTType? {
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) { return .fileURL }
+        if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) { return .png }
+        return provider.registeredTypeIdentifiers.compactMap { UTType($0) }.first {
+            $0.conforms(to: .image) || $0.conforms(to: .audiovisualContent)
+        }
+    }
+
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard !store.needsDesktopAuth, !store.isSubmitting, !isUploading else { return false }
-        let items = providers.compactMap { provider -> (NSItemProvider, UTType)? in
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                return (provider, .fileURL)
-            }
-            guard let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: {
-                $0.conforms(to: .image) || $0.conforms(to: .audiovisualContent)
-            }) else { return nil }
-            return (provider, type)
+        let items = providers.compactMap { provider in
+            Self.preferredDropType(for: provider).map { (provider, $0) }
         }
         guard !items.isEmpty else { return false }
         Task {
@@ -763,13 +765,18 @@ private struct GlinkEmailVerificationCard: View {
                 Text(email).font(.caption).foregroundStyle(.secondary)
             }
             if challengeId != nil {
+                #if os(macOS)
+                GlinkDropForwardingTextField(
+                    placeholder: "6-digit code", text: $code, drop: nil, onSubmit: { Task { await confirm() } },
+                    allowsAutocorrection: false, contentType: .oneTimeCode
+                )
+                #else
                 TextField("6-digit code", text: $code)
                     .textFieldStyle(.roundedBorder)
                     .textContentType(.oneTimeCode)
-                    #if os(iOS)
                     .keyboardType(.numberPad)
-                    #endif
                     .onSubmit { Task { await confirm() } }
+                #endif
             }
             HStack {
                 Button(challengeId == nil ? "Send Code" : "Resend") {

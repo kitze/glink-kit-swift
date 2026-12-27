@@ -56,13 +56,24 @@ final class GlinkDropForwardingTextView: NSTextView {
         super.acceptableDragTypes + GlinkAttachmentDrop.types
     }
 
+    // Fields without an attachment handler (such as verification codes) accept only text.
+    private func allowsDrag(_ sender: NSDraggingInfo) -> Bool {
+        guard isEditable else {
+            if drop?.isTargeted == true { drop?.isTargeted = false }
+            return false
+        }
+        return drop != nil || !GlinkAttachmentDrop.accepts(sender.draggingPasteboard)
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard allowsDrag(sender) else { return [] }
         guard GlinkAttachmentDrop.accepts(sender.draggingPasteboard) else { return super.draggingEntered(sender) }
         drop?.isTargeted = true
         return .copy
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard allowsDrag(sender) else { return [] }
         guard GlinkAttachmentDrop.accepts(sender.draggingPasteboard) else { return super.draggingUpdated(sender) }
         return .copy
     }
@@ -76,10 +87,12 @@ final class GlinkDropForwardingTextView: NSTextView {
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        GlinkAttachmentDrop.accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
+        guard allowsDrag(sender) else { return false }
+        return GlinkAttachmentDrop.accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard allowsDrag(sender) else { return false }
         let board = sender.draggingPasteboard
         guard GlinkAttachmentDrop.accepts(board) else { return super.performDragOperation(sender) }
         drop?.isTargeted = false
@@ -105,7 +118,8 @@ struct GlinkDropForwardingTextEditor: NSViewRepresentable {
         view.font = .preferredFont(forTextStyle: .body)
         view.isVerticallyResizable = true
         view.autoresizingMask = [.width]
-        view.textContainer?.widthTracksTextView = true
+        // The reply editor gets its width from SwiftUI before its scroll view has a frame.
+        view.textContainer?.widthTracksTextView = lineLimit == nil
         view.delegate = context.coordinator
         scroll.documentView = view
         return scroll
@@ -123,6 +137,7 @@ struct GlinkDropForwardingTextEditor: NSViewRepresentable {
         guard let lineLimit, let width = proposal.width, width.isFinite,
               let view = nsView.documentView as? NSTextView, let font = view.font,
               let manager = view.layoutManager, let container = view.textContainer else { return nil }
+        container.containerSize = CGSize(width: width, height: .greatestFiniteMagnitude)
         manager.ensureLayout(for: container)
         let line = manager.defaultLineHeight(for: font)
         let height = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
@@ -153,10 +168,11 @@ private final class GlinkTextFieldCell: NSTextFieldCell {
 struct GlinkDropForwardingTextField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
-    let drop: GlinkAttachmentDrop
+    let drop: GlinkAttachmentDrop?
     let onSubmit: () -> Void
     var autoFocus = false
     var allowsAutocorrection = true
+    var contentType: NSTextContentType?
 
     func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
 
@@ -166,8 +182,17 @@ struct GlinkDropForwardingTextField: NSViewRepresentable {
         field.isEditable = true
         field.isSelectable = true
         field.isBezeled = true
-        field.bezelStyle = .roundedBezel
+        // AppKit forces drawsBackground off for roundedBezel. Round the filled field instead.
+        field.bezelStyle = .squareBezel
+        field.wantsLayer = true
+        field.layer?.cornerRadius = 6
+        field.layer?.masksToBounds = true
         field.usesSingleLineMode = true
+        field.cell?.wraps = false
+        field.cell?.isScrollable = true
+        field.drawsBackground = true
+        field.backgroundColor = .textBackgroundColor
+        field.contentType = contentType
         field.font = .systemFont(ofSize: NSFont.systemFontSize)
         field.placeholderString = placeholder
         field.delegate = context.coordinator

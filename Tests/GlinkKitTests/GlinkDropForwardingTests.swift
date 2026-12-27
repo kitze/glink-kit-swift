@@ -127,6 +127,105 @@ final class GlinkDropForwardingTests: XCTestCase {
     }
 
     @MainActor
+    private func withFocusedField(
+        _ field: GlinkDropForwardingTextField,
+        check: (NSTextField, GlinkDropForwardingTextView) throws -> Void
+    ) async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: field.frame(width: 200))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let editor = try XCTUnwrap(window.firstResponder as? GlinkDropForwardingTextView)
+        try check(XCTUnwrap(editor.delegate as? NSTextField), editor)
+    }
+
+    @MainActor
+    func testLongFieldScrollsAndKeepsBackground() async throws {
+        let text = String(repeating: "abcdefghij", count: 15) + "@example.com"
+        let field = GlinkDropForwardingTextField(
+            placeholder: "Email", text: .constant(text), drop: Receiver().drop, onSubmit: {}, autoFocus: true
+        )
+        try await withFocusedField(field) { field, editor in
+            let cell = try XCTUnwrap(field.cell)
+            XCTAssertTrue(cell.isScrollable)
+            XCTAssertFalse(cell.wraps)
+            XCTAssertTrue(field.drawsBackground)
+            XCTAssertEqual(field.backgroundColor, .textBackgroundColor)
+            let end = NSRange(location: text.utf16.count, length: 0)
+            editor.setSelectedRange(end)
+            editor.scrollRangeToVisible(end)
+            XCTAssertGreaterThan(editor.visibleRect.minX, 0)
+            XCTAssertEqual(editor.string, text)
+            XCTAssertEqual(field.stringValue, text)
+        }
+    }
+
+    @MainActor
+    func testVerificationCodeRejectsFileAndPath() async throws {
+        let code = GlinkDropForwardingTextField(
+            placeholder: "6-digit code", text: .constant("123"), drop: nil, onSubmit: {},
+            autoFocus: true, allowsAutocorrection: false, contentType: .oneTimeCode
+        )
+        try await withFocusedField(code) { field, editor in
+            XCTAssertEqual(field.contentType, .oneTimeCode)
+            let drag = Drag(editor)
+            defer { drag.draggingPasteboard.releaseGlobally() }
+            let item = NSPasteboardItem()
+            item.setString("/Users/alice/secret.png", forType: .string)
+            item.setString("file:///Users/alice/secret.png", forType: .fileURL)
+            XCTAssertTrue(drag.draggingPasteboard.writeObjects([item]))
+            XCTAssertEqual(editor.draggingEntered(drag), [])
+            XCTAssertEqual(editor.draggingUpdated(drag), [])
+            XCTAssertFalse(editor.prepareForDragOperation(drag))
+            XCTAssertFalse(editor.performDragOperation(drag))
+            XCTAssertEqual(editor.string, "123")
+        }
+    }
+
+    @MainActor
+    func testDisabledEditorRejectsDropsAndClearsHighlight() {
+        _ = NSApplication.shared
+        let editor = GlinkDropForwardingTextView()
+        let receiver = Receiver()
+        editor.drop = receiver.drop
+        let drag = Drag(editor)
+        defer { drag.draggingPasteboard.releaseGlobally() }
+        XCTAssertTrue(drag.draggingPasteboard.setData(Data([1]), forType: .png))
+        XCTAssertEqual(editor.draggingEntered(drag), .copy)
+        XCTAssertTrue(receiver.targeted)
+        editor.isEditable = false
+        XCTAssertEqual(editor.draggingUpdated(drag), [])
+        XCTAssertFalse(receiver.targeted)
+        XCTAssertEqual(editor.draggingEntered(drag), [])
+        XCTAssertFalse(editor.prepareForDragOperation(drag))
+        XCTAssertFalse(editor.performDragOperation(drag))
+        XCTAssertFalse(receiver.targeted)
+        XCTAssertTrue(receiver.inputs.isEmpty)
+    }
+
+    @MainActor
+    func testPrefilledReplyWrapsAtProposedWidth() {
+        _ = NSApplication.shared
+        let reply = GlinkDropForwardingTextEditor(
+            text: .constant("A prefilled reply that wraps across multiple lines."),
+            drop: Receiver().drop, lineLimit: 4
+        )
+        let narrow = NSHostingView(rootView: reply.frame(width: 120)).fittingSize
+        let wide = NSHostingView(rootView: reply.frame(width: 600)).fittingSize
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        XCTAssertLessThanOrEqual(narrow.height, wide.height * 4)
+    }
+
+    @MainActor
     func testTitleFocusWhenDesktopAuthClears() async throws {
         _ = NSApplication.shared
         let host = "\(UUID().uuidString.lowercased()).test.glink.local"

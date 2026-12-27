@@ -30,6 +30,65 @@ final class GlinkReportMediaTests: XCTestCase {
         XCTAssertTrue(Set(types + [.fileURL, .audiovisualContent]).isSubset(of: GlinkUIHelpers.allowedDropContentTypes))
     }
 
+    @MainActor
+    func testProviderPrefersPNGButKeepsOriginalFileURLs() {
+        let provider = NSItemProvider()
+        for type in [UTType.tiff, .jpeg, .png, .fileURL] {
+            provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) { completion in
+                completion(Data(), nil)
+                return nil
+            }
+            let expected: UTType = type == .jpeg ? .tiff : type
+            XCTAssertEqual(GlinkReportSheet.preferredDropType(for: provider), expected)
+        }
+    }
+
+    func testRejectsPDFBeforeRasterization() async throws {
+        let buffer = NSMutableData()
+        let consumer = try XCTUnwrap(CGDataConsumer(data: buffer))
+        var bounds = CGRect(x: 0, y: 0, width: 32, height: 32)
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+        context.beginPDFPage(nil)
+        context.fill(bounds)
+        context.endPDFPage()
+        context.closePDF()
+        let pdf = buffer as Data
+        let document = try XCTUnwrap(CGDataProvider(data: pdf as CFData))
+        XCTAssertEqual(CGPDFDocument(document)?.numberOfPages, 1)
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = base.appendingPathExtension("pdf")
+        let renamed = base.appendingPathExtension("png")
+        defer {
+            try? FileManager.default.removeItem(at: original)
+            try? FileManager.default.removeItem(at: renamed)
+        }
+        try pdf.write(to: original)
+        try pdf.write(to: renamed)
+
+        func assertUnsupported(_ operation: () async throws -> GlinkPreparedMedia) async {
+            do {
+                _ = try await operation()
+                XCTFail("Accepted an unsupported file")
+            } catch let error as GlinkAPIError {
+                XCTAssertEqual(error.status, 415)
+                XCTAssertEqual(error.code, "INVALID_FILE_TYPE")
+                XCTAssertEqual(error.message, "Unsupported file type. Choose an image or video.")
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+        await assertUnsupported { try await GlinkPreparedMedia.prepare(fileURL: original, intake: false) }
+        await assertUnsupported { try await GlinkPreparedMedia.prepare(fileURL: renamed, intake: true) }
+        await assertUnsupported { try await GlinkReportImage.prepare(pdf) }
+
+        // Even decodable image bytes cannot override an unsupported extension.
+        try imageData(.png).write(to: original)
+        await assertUnsupported {
+            try await GlinkPreparedMedia.prepare(fileURL: original, intake: false, typeHint: .png)
+        }
+    }
+
     private func imageData(_ type: UTType, frames: Int = 1, metadata: [CFString: Any] = [:]) throws -> Data {
         let context = try XCTUnwrap(CGContext(
             data: nil, width: 4000, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,

@@ -14,8 +14,11 @@ enum GlinkMediaInput: Sendable {
         case .file(let url):
             return try await GlinkPreparedMedia.prepare(fileURL: url, intake: intake)
         case .bytes(let data, let type):
-            if type.conforms(to: .image) {
+            if GlinkReportImage.supports(type) {
                 return try await GlinkReportImage.prepare(data)
+            }
+            guard type.conforms(to: .audiovisualContent), !type.conforms(to: .audio) else {
+                throw GlinkPreparedMedia.unsupportedType
             }
             return try await GlinkReportVideo.prepare(
                 data, mimeType: type.preferredMIMEType ?? "video/quicktime",
@@ -29,6 +32,10 @@ struct GlinkPreparedMedia: Sendable {
     let data: Data
     let fileName: String
     let mimeType: String
+
+    static let unsupportedType = GlinkAPIError(
+        status: 415, code: "INVALID_FILE_TYPE", message: "Unsupported file type. Choose an image or video."
+    )
 
     static func fileSize(_ url: URL) throws -> Int {
         guard url.isFileURL else { throw GlinkAPIError(status: 400, message: "Choose a local file.") }
@@ -45,13 +52,15 @@ struct GlinkPreparedMedia: Sendable {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         let mime = GlinkUIHelpers.mimeType(for: url)
-        let type = typeHint ?? UTType(filenameExtension: url.pathExtension)
-        if mime.hasPrefix("video/") || type?.conforms(to: .audiovisualContent) == true {
+        // A provider hint must never override an explicit file extension.
+        let type = url.pathExtension.isEmpty ? typeHint : UTType(filenameExtension: url.pathExtension)
+        if mime.hasPrefix("video/") || type?.conforms(to: .movie) == true || type?.conforms(to: .video) == true {
             return try await GlinkReportVideo.prepare(
                 fileURL: url, mimeType: mime,
                 maxBytes: intake ? GlinkUploadConstraints.maxIntakeVideoBytes : GlinkUploadConstraints.maxVideoBytes
             )
         }
+        guard let type, GlinkReportImage.supports(type) else { throw unsupportedType }
         guard try fileSize(url) <= GlinkUploadConstraints.maxRawImageInputBytes else {
             throw GlinkAPIError(status: 413, message: "Choose an image up to 50 MiB.")
         }
